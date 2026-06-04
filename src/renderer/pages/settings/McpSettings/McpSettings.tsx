@@ -40,13 +40,14 @@ import { useSharedCache } from '@renderer/data/hooks/useCache'
 import { useMcpRuntimeStatus } from '@renderer/hooks/useMcpRuntimeStatus'
 import { useMcpServer } from '@renderer/hooks/useMcpServer'
 import { useMcpServerTrust } from '@renderer/hooks/useMcpServerTrust'
-import MCPDescription from '@renderer/pages/settings/McpSettings/McpDescription'
-import type { MCPPrompt, MCPResource, MCPTool } from '@renderer/types'
+import McpDescription from '@renderer/pages/settings/McpSettings/McpDescription'
+import type { McpPrompt, McpResource, McpTool } from '@renderer/types'
 import { parseKeyValueString } from '@renderer/utils/env'
 import { formatMcpError } from '@renderer/utils/error'
 import { cn } from '@renderer/utils/style'
-import type { MCPServerLogEntry } from '@shared/config/types'
-import type { MCPServer } from '@shared/data/types/mcpServer'
+import type { McpServerLogEntry } from '@shared/config/types'
+import type { UpdateMcpServerDto } from '@shared/data/api/schemas/mcpServers'
+import type { McpServer } from '@shared/data/types/mcpServer'
 import { useNavigate, useParams } from '@tanstack/react-router'
 import { ArrowLeft, ChevronDown, SaveIcon, X } from 'lucide-react'
 import React, { useCallback, useEffect, useState } from 'react'
@@ -55,9 +56,10 @@ import { useTranslation } from 'react-i18next'
 import * as z from 'zod'
 
 import { SettingContainer, SettingDivider, SettingTitle } from '..'
-import MCPPromptsSection from './McpPrompt'
-import MCPResourcesSection from './McpResource'
-import MCPToolsSection from './McpTool'
+import McpPromptsSection from './McpPrompt'
+import McpResourcesSection from './McpResource'
+import McpToolsSection from './McpTool'
+import { toUpdateMcpServerDto } from './utils'
 
 const logger = loggerService.withContext('McpSettings')
 
@@ -90,7 +92,7 @@ const buildMcpSchema = (t: (key: string) => string) =>
       }
     })
 
-type MCPFormValues = z.infer<ReturnType<typeof buildMcpSchema>>
+type McpFormValues = z.infer<ReturnType<typeof buildMcpSchema>>
 
 interface Registry {
   name: string
@@ -125,11 +127,11 @@ const McpSettings: React.FC = () => {
   const serverId = params.serverId
   const { server, isLoading: isServerLoading, updateMcpServer, deleteMcpServer } = useMcpServer(serverId ?? '')
 
-  const updateServerBody = useCallback((body: Partial<MCPServer>) => updateMcpServer({ body }), [updateMcpServer])
+  const updateServerBody = useCallback((body: UpdateMcpServerDto) => updateMcpServer({ body }), [updateMcpServer])
 
   const { ensureServerTrusted } = useMcpServerTrust(updateServerBody)
-  const [serverType, setServerType] = useState<MCPServer['type']>('stdio')
-  const form = useForm<MCPFormValues>({
+  const [serverType, setServerType] = useState<McpServer['type']>('stdio')
+  const form = useForm<McpFormValues>({
     resolver: zodResolver(buildMcpSchema(t)) as any,
     defaultValues: {
       name: '',
@@ -155,11 +157,11 @@ const McpSettings: React.FC = () => {
   const [loadingServer, setLoadingServer] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<TabKey>('settings')
   const [toolSearchText, setToolSearchText] = useState('')
-  const [tools] = useSharedCache(serverId ? mcpToolsCacheKey(serverId) : mcpToolsCacheKey('__draft__'), [] as MCPTool[])
+  const [tools] = useSharedCache(serverId ? mcpToolsCacheKey(serverId) : mcpToolsCacheKey('__draft__'), [] as McpTool[])
   const runtimeStatus = useMcpRuntimeStatus(server?.id, Boolean(server?.isActive))
 
-  const [prompts, setPrompts] = useState<MCPPrompt[]>([])
-  const [resources, setResources] = useState<MCPResource[]>([])
+  const [prompts, setPrompts] = useState<McpPrompt[]>([])
+  const [resources, setResources] = useState<McpResource[]>([])
   const [isShowRegistry, setIsShowRegistry] = useState(false)
   const [registry, setRegistry] = useState<Registry[]>()
   const [customRegistryUrl, setCustomRegistryUrl] = useState('')
@@ -168,7 +170,7 @@ const McpSettings: React.FC = () => {
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [serverVersion, setServerVersion] = useState<string | null>(null)
   const [logModalOpen, setLogModalOpen] = useState(false)
-  const [logs, setLogs] = useState<(MCPServerLogEntry & { serverId?: string })[]>([])
+  const [logs, setLogs] = useState<(McpServerLogEntry & { serverId?: string })[]>([])
 
   const { theme } = useTheme()
 
@@ -177,7 +179,7 @@ const McpSettings: React.FC = () => {
   // Initialize form values whenever the server changes
   useEffect(() => {
     if (!server) return
-    const serverType: MCPServer['type'] = server.type || (server.baseUrl ? 'sse' : 'stdio')
+    const serverType: McpServer['type'] = server.type || (server.baseUrl ? 'sse' : 'stdio')
     setServerType(serverType)
 
     // Set registry UI state based on command and registryUrl
@@ -370,7 +372,7 @@ const McpSettings: React.FC = () => {
       const values = form.getValues()
 
       // set basic fields
-      const mcpServer: MCPServer = {
+      const mcpServer: McpServer = {
         ...server,
         id: server.id,
         name: values.name,
@@ -405,9 +407,11 @@ const McpSettings: React.FC = () => {
         mcpServer.headers = parseKeyValueString(values.headers)
       }
 
+      const mcpServerDto = toUpdateMcpServerDto(mcpServer)
+
       if (server.isActive) {
         try {
-          await updateMcpServer({ body: { ...mcpServer, isActive: true } })
+          await updateMcpServer({ body: { ...mcpServerDto, isActive: true } })
           await window.api.mcp.restartServer(server.id)
           window.toast.success(t('settings.mcp.updateSuccess'))
           setIsFormChanged(false)
@@ -419,7 +423,7 @@ const McpSettings: React.FC = () => {
           })
         }
       } else {
-        await updateMcpServer({ body: { ...mcpServer, isActive: false } })
+        await updateMcpServer({ body: { ...mcpServerDto, isActive: false } })
         window.toast.success(t('settings.mcp.updateSuccess'))
         setIsFormChanged(false)
       }
@@ -475,7 +479,7 @@ const McpSettings: React.FC = () => {
   }
 
   const onDeleteMcpServer = useCallback(
-    async (serverToDelete: MCPServer) => {
+    async (serverToDelete: McpServer) => {
       try {
         window.modal.confirm({
           title: t('settings.mcp.deleteServer'),
@@ -559,7 +563,7 @@ const McpSettings: React.FC = () => {
 
   // Handle toggling a tool on/off
   const handleToggleTool = useCallback(
-    async (tool: MCPTool, enabled: boolean) => {
+    async (tool: McpTool, enabled: boolean) => {
       if (!server) return
       // Create a new disabledTools array or use the existing one
       let disabledTools = [...(server.disabledTools || [])]
@@ -582,7 +586,7 @@ const McpSettings: React.FC = () => {
 
   // Handle toggling auto-approve for a tool
   const handleToggleAutoApprove = useCallback(
-    async (tool: MCPTool, autoApprove: boolean) => {
+    async (tool: McpTool, autoApprove: boolean) => {
       if (!server) return
       let disabledAutoApproveTools = [...(server.disabledAutoApproveTools || [])]
 
@@ -650,7 +654,7 @@ const McpSettings: React.FC = () => {
                             value={field.value}
                             onValueChange={(value) => {
                               field.onChange(value)
-                              setServerType(value as MCPServer['type'])
+                              setServerType(value as McpServer['type'])
                             }}>
                             <SelectTrigger className="w-full">
                               <SelectValue />
@@ -1013,7 +1017,7 @@ const McpSettings: React.FC = () => {
     tabs.push({
       key: 'description',
       label: t('settings.mcp.tabs.description'),
-      children: <MCPDescription searchKey={server.searchKey} />
+      children: <McpDescription searchKey={server.searchKey} />
     })
   }
 
@@ -1031,7 +1035,7 @@ const McpSettings: React.FC = () => {
               description={runtimeError}
             />
           ) : (
-            <MCPToolsSection
+            <McpToolsSection
               tools={tools}
               server={server}
               searchText={toolSearchText}
@@ -1047,12 +1051,12 @@ const McpSettings: React.FC = () => {
       {
         key: 'prompts',
         label: t('settings.mcp.tabs.prompts') + (prompts.length > 0 ? ` (${prompts.length})` : ''),
-        children: <MCPPromptsSection prompts={prompts} />
+        children: <McpPromptsSection prompts={prompts} />
       },
       {
         key: 'resources',
         label: t('settings.mcp.tabs.resources') + (resources.length > 0 ? ` (${resources.length})` : ''),
-        children: <MCPResourcesSection resources={resources} />
+        children: <McpResourcesSection resources={resources} />
       }
     )
   }
@@ -1070,85 +1074,89 @@ const McpSettings: React.FC = () => {
           onValueChange={(value) => setActiveTab(value as TabKey)}
           variant="line"
           className="flex min-h-0 flex-1 flex-col bg-transparent">
-          <div className="shrink-0 px-4 pt-4">
-            <SettingTitle className="min-w-0 flex-wrap gap-2">
-              <Flex className="min-w-0 flex-1 flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  className="shrink-0 rounded-full"
-                  aria-label={t('common.back')}
-                  title={t('common.back')}
-                  onClick={() => void navigate({ to: '/settings/mcp/servers' })}>
-                  <ArrowLeft size={16} />
-                </Button>
-                <Flex className="min-w-0 flex-1 items-center gap-2">
-                  <ServerName className="truncate">{server?.name}</ServerName>
-                  <McpRuntimeStatusBadge state={server.isActive ? runtimeStatus.state : 'disabled'}>
-                    {runtimeStatusLabel}
-                  </McpRuntimeStatusBadge>
-                  {serverVersion && <VersionBadge count={serverVersion} color="blue" />}
-                  <Button size="sm" variant="ghost" className="shrink-0" onClick={() => setLogModalOpen(true)}>
-                    {t('settings.mcp.logs', 'View Logs')}
-                  </Button>
+          <div className="shrink-0 px-6 pt-4">
+            <div className="mx-auto w-full max-w-3xl">
+              <SettingTitle className="min-w-0 flex-wrap gap-2">
+                <Flex className="min-w-0 flex-1 flex-wrap items-center gap-2">
                   <Button
-                    size="icon-sm"
+                    type="button"
                     variant="ghost"
-                    className="shrink-0"
-                    aria-label={t('common.delete')}
-                    title={t('common.delete')}
-                    onClick={() => onDeleteMcpServer(server)}>
-                    <DeleteIcon size={14} className="lucide-custom text-destructive" />
+                    size="icon-sm"
+                    className="shrink-0 rounded-full"
+                    aria-label={t('common.back')}
+                    title={t('common.back')}
+                    onClick={() => void navigate({ to: '/settings/mcp/servers' })}>
+                    <ArrowLeft size={16} />
+                  </Button>
+                  <Flex className="min-w-0 flex-1 items-center gap-2">
+                    <ServerName className="truncate">{server?.name}</ServerName>
+                    <McpRuntimeStatusBadge state={server.isActive ? runtimeStatus.state : 'disabled'}>
+                      {runtimeStatusLabel}
+                    </McpRuntimeStatusBadge>
+                    {serverVersion && <VersionBadge count={serverVersion} color="blue" />}
+                    <Button size="sm" variant="ghost" className="shrink-0" onClick={() => setLogModalOpen(true)}>
+                      {t('settings.mcp.logs', 'View Logs')}
+                    </Button>
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      className="shrink-0"
+                      aria-label={t('common.delete')}
+                      title={t('common.delete')}
+                      onClick={() => onDeleteMcpServer(server)}>
+                      <DeleteIcon size={14} className="lucide-custom text-destructive" />
+                    </Button>
+                  </Flex>
+                </Flex>
+                <Flex className="shrink-0 items-center gap-3">
+                  <Switch
+                    checked={server.isActive}
+                    key={server.id}
+                    loading={loadingServer === server.id}
+                    onCheckedChange={onToggleActive}
+                  />
+                  <Button
+                    size="sm"
+                    variant="default"
+                    onClick={onSave}
+                    disabled={loading || !isFormChanged || activeTabValue !== 'settings'}
+                    className="rounded-full">
+                    <SaveIcon size={14} />
+                    {t('common.save')}
                   </Button>
                 </Flex>
-              </Flex>
-              <Flex className="shrink-0 items-center gap-3">
-                <Switch
-                  checked={server.isActive}
-                  key={server.id}
-                  loading={loadingServer === server.id}
-                  onCheckedChange={onToggleActive}
-                />
-                <Button
-                  size="sm"
-                  variant="default"
-                  onClick={onSave}
-                  disabled={loading || !isFormChanged || activeTabValue !== 'settings'}
-                  className="rounded-full">
-                  <SaveIcon size={14} />
-                  {t('common.save')}
-                </Button>
-              </Flex>
-            </SettingTitle>
-            <SettingDivider className="mb-0" />
-            <div className="mt-1 flex min-w-0 items-center justify-between gap-2">
-              <TabsList className="min-w-0 max-w-full overflow-x-auto">
-                {tabs.map((tab) => (
-                  <TabsTrigger key={tab.key} value={tab.key}>
-                    {tab.label}
-                  </TabsTrigger>
-                ))}
-              </TabsList>
-              {activeTabValue === 'tools' && tools.length > 0 && (
-                <div className="shrink-0 pt-1">
-                  <CollapsibleSearchBar
-                    onSearch={setToolSearchText}
-                    placeholder={t('common.search')}
-                    tooltip={t('common.search')}
-                    maxWidth={220}
-                    style={{ borderRadius: 20 }}
-                  />
-                </div>
-              )}
+              </SettingTitle>
+              <SettingDivider className="mb-0" />
+              <div className="mt-1 flex min-w-0 items-center justify-between gap-2">
+                <TabsList className="min-w-0 max-w-full overflow-x-auto">
+                  {tabs.map((tab) => (
+                    <TabsTrigger key={tab.key} value={tab.key}>
+                      {tab.label}
+                    </TabsTrigger>
+                  ))}
+                </TabsList>
+                {activeTabValue === 'tools' && tools.length > 0 && (
+                  <div className="shrink-0 pt-1">
+                    <CollapsibleSearchBar
+                      onSearch={setToolSearchText}
+                      placeholder={t('common.search')}
+                      tooltip={t('common.search')}
+                      maxWidth={220}
+                      style={{ borderRadius: 20 }}
+                    />
+                  </div>
+                )}
+              </div>
             </div>
           </div>
-          <Scrollbar className="min-h-0 flex-1 px-4 pt-2 pb-4">
-            {tabs.map((tab) => (
-              <TabsContent key={tab.key} value={tab.key} className="mt-0 min-h-0">
-                {tab.children}
-              </TabsContent>
-            ))}
+          <Scrollbar className="min-h-0 flex-1 pt-2 pb-4">
+            <div className="mx-auto w-full max-w-3xl px-6">
+              {tabs.map((tab) => (
+                <TabsContent key={tab.key} value={tab.key} className="mt-0 min-h-0">
+                  {tab.children}
+                </TabsContent>
+              ))}
+            </div>
           </Scrollbar>
         </Tabs>
       </SettingContainer>
@@ -1253,7 +1261,7 @@ const PreBlock = ({ className, ...props }: React.ComponentPropsWithoutRef<'pre'>
   />
 )
 
-function mapLogLevelClass(level: MCPServerLogEntry['level']) {
+function mapLogLevelClass(level: McpServerLogEntry['level']) {
   switch (level) {
     case 'error':
     case 'stderr':

@@ -6,7 +6,8 @@ import { BaseService, Injectable, Phase, ServicePhase } from '@main/core/lifecyc
 import { topicNamingService } from '@main/services/TopicNamingService'
 import type { Span } from '@opentelemetry/api'
 import type { AgentEntity, AgentPermissionMode, UpdateAgentDto } from '@shared/data/api/schemas/agents'
-import type { CherryUIMessage, Message } from '@shared/data/types/message'
+import type { AgentSessionMessageEntity } from '@shared/data/types/agent'
+import type { CherryUIMessage } from '@shared/data/types/message'
 import { parseUniqueModelId, type UniqueModelId } from '@shared/data/types/model'
 import type { UIMessageChunk } from 'ai'
 import { v7 as uuidv7 } from 'uuid'
@@ -19,7 +20,6 @@ import {
   type AgentRuntimeTraceContext,
   runtimeDriverRegistry
 } from '../runtime'
-import { PendingMessageQueue } from '../runtime/aiSdk/loop/PendingMessageQueue'
 import { type DispatchDecision, toolApprovalRegistry } from '../runtime/claudeCode/ToolApprovalRegistry'
 import { PersistenceListener } from '../streamManager/listeners/PersistenceListener'
 import { TraceFlushListener } from '../streamManager/listeners/TraceFlushListener'
@@ -32,6 +32,34 @@ const DEFAULT_IDLE_TTL_MS = 5 * 60 * 1000
 export type AgentSessionRuntimeStatus = 'active' | 'idle'
 export type AgentSessionRuntimeTerminalStatus = 'success' | 'paused' | 'error'
 
+/**
+ * Why an in-flight turn is being stopped — selects how much runtime state to
+ * tear down (see {@link STOP_POLICY}). Derived from the service's own typed
+ * state (`turn.interruptRequested`), never from the abort signal's `reason`, so
+ * a user Stop can't be misread as a steer interrupt. An abort with nothing
+ * requested defaults to `user-stop` — the safe-failure direction (full teardown
+ * closes the connection, killing the runtime/subagent).
+ */
+type AgentTurnStopIntent = 'interrupt' | 'user-stop'
+
+interface TurnStopPolicy {
+  /** Terminal status stamped on the turn when the session survives the stop. */
+  turnStatus: AgentSessionRuntimeTerminalStatus
+  /** Tear the whole session down (connection + entry), not just the turn. */
+  closeSession: boolean
+}
+
+/**
+ * `interrupt` (steer): pause this turn but keep the connection + session so the
+ * queued message can open the next turn (the runtime was gracefully interrupted,
+ * not closed — the warm query survives). `user-stop`: tear the session down so
+ * `connection.close()` kills the runtime query and its subagent.
+ */
+const STOP_POLICY: Record<AgentTurnStopIntent, TurnStopPolicy> = {
+  interrupt: { turnStatus: 'paused', closeSession: false },
+  'user-stop': { turnStatus: 'paused', closeSession: true }
+}
+
 export interface BeginAgentSessionTurnInput {
   sessionId: string
   topicId: string
@@ -39,13 +67,12 @@ export interface BeginAgentSessionTurnInput {
   agentType: string
   modelId: UniqueModelId
   assistantMessageId?: string
-  userMessage?: Message
+  userMessage?: AgentSessionMessageEntity
   traceId?: string
   rootSpanId?: string
 }
 
 export interface AgentSessionRuntimeHandle {
-  pendingMessages: PendingMessageQueue
   listeners: StreamListener[]
   turnId: string
 }
@@ -71,7 +98,7 @@ export interface AgentSessionRuntimeSnapshot {
 type AgentSessionTurn = {
   turnId: string
   assistantMessageId?: string
-  userMessage: Message
+  userMessage: AgentSessionMessageEntity
   modelId: UniqueModelId
   admitted: boolean
   terminalStatus?: AgentSessionRuntimeTerminalStatus
@@ -88,9 +115,11 @@ type AgentSessionRuntimeEntry = {
   agentType: string
   modelId: UniqueModelId
   status: AgentSessionRuntimeStatus
-  pendingMessages: PendingMessageQueue
+  pendingTurns: AgentSessionMessageEntity[]
   connection?: AgentRuntimeConnection
   connectionLoop?: Promise<void>
+  /** In-flight {@link ensureConnection} promise — shared by concurrent callers so only one connect runs. */
+  connecting?: Promise<boolean>
   currentTurn?: AgentSessionTurn
   lastResumeToken?: string
   lastTerminalStatus?: AgentSessionRuntimeTerminalStatus
@@ -136,6 +165,12 @@ export class AgentSessionRuntimeService extends BaseService {
   private readonly entries = new Map<string, AgentSessionRuntimeEntry>()
 
   protected async onInit(): Promise<void> {
+    // Resolve agent-session assistant rows a prior main-process crash left `pending` — at boot the
+    // in-memory entry map is empty, so every such row is stale. Mirrors AiStreamManager's chat
+    // reconcile so both message tables are settled on restart (neither stays a frozen "thinking"
+    // bubble); agent sessions additionally recover conversation context via the resume token.
+    await this.reconcileStalePendingMessages()
+
     this.registerDisposable(
       agentService.onAgentUpdated(({ agentId, updates, agent }) => {
         void this.handleAgentUpdated(agentId, updates, agent).catch((error) => {
@@ -145,10 +180,20 @@ export class AgentSessionRuntimeService extends BaseService {
     )
   }
 
+  private async reconcileStalePendingMessages(): Promise<void> {
+    try {
+      const staleIds = await agentSessionMessageService.findPendingAssistantMessageIds()
+      if (staleIds.length === 0) return
+      logger.info('Reconciling crash-orphaned pending agent-session messages', { count: staleIds.length })
+      await agentSessionMessageService.markMessagesError(staleIds)
+    } catch (error) {
+      logger.error('Failed to reconcile stale pending agent-session messages', { error })
+    }
+  }
+
   beginTurn(input: BeginAgentSessionTurnInput): AgentSessionRuntimeHandle {
-    const pendingMessages = new PendingMessageQueue((message) => this.enqueueUserMessage(input.sessionId, message))
     const turnId = crypto.randomUUID()
-    const userMessage = input.userMessage ?? createSyntheticUserMessage(input.topicId)
+    const userMessage = input.userMessage ?? createSyntheticUserMessage(input.sessionId)
     const existing = this.entries.get(input.sessionId)
     const turn: AgentSessionTurn = {
       turnId,
@@ -163,17 +208,15 @@ export class AgentSessionRuntimeService extends BaseService {
 
     if (existing?.status === 'idle') {
       this.clearIdleTimer(existing)
-      existing.pendingMessages.close()
+      existing.pendingTurns = []
       existing.topicId = input.topicId
       existing.agentId = input.agentId
       existing.agentType = input.agentType
       existing.modelId = input.modelId
       existing.status = 'active'
-      existing.pendingMessages = pendingMessages
       existing.currentTurn = turn
 
       return {
-        pendingMessages,
         listeners: [
           this.createPersistenceListener(existing, userMessage),
           new AgentSessionRuntimeTerminalListener(this, input.sessionId),
@@ -192,13 +235,12 @@ export class AgentSessionRuntimeService extends BaseService {
       agentType: input.agentType,
       modelId: input.modelId,
       status: 'active',
-      pendingMessages,
+      pendingTurns: [],
       currentTurn: turn
     }
     this.entries.set(input.sessionId, entry)
 
     return {
-      pendingMessages,
       listeners: [
         this.createPersistenceListener(entry, userMessage),
         new AgentSessionRuntimeTerminalListener(this, input.sessionId),
@@ -250,12 +292,17 @@ export class AgentSessionRuntimeService extends BaseService {
           this.clearIdleTimer(entry)
           turn.controller = controller
 
-          const onAbort = () => this.closeCurrentTurn(entry, 'paused')
-          if (input.signal.aborted) onAbort()
-          else input.signal.addEventListener('abort', onAbort, { once: true })
+          const onAbort = () => this.stopTurn(entry, turn.interruptRequested ? 'interrupt' : 'user-stop')
+          if (input.signal.aborted) {
+            onAbort()
+            return
+          } else {
+            input.signal.addEventListener('abort', onAbort, { once: true })
+          }
 
-          controller.enqueue({ type: 'stream-start', warnings: [] } as unknown as UIMessageChunk)
-          await this.ensureConnection(entry)
+          controller.enqueue({ type: 'start' })
+          const connected = await this.ensureConnection(entry)
+          if (!connected || !this.isCurrentEntry(entry) || turn.terminalStatus) return
           await this.admitTurn(entry, turn)
         } catch (error) {
           controller.error(error)
@@ -267,11 +314,11 @@ export class AgentSessionRuntimeService extends BaseService {
     })
   }
 
-  enqueueUserMessage(sessionId: string, _message: Message): void {
-    void _message
+  enqueueUserMessage(sessionId: string, message: AgentSessionMessageEntity): void {
     const entry = this.entries.get(sessionId)
     if (!entry) return
 
+    entry.pendingTurns.push(message)
     entry.status = 'active'
     this.clearIdleTimer(entry)
 
@@ -302,10 +349,13 @@ export class AgentSessionRuntimeService extends BaseService {
     if (entry.currentTurn) entry.currentTurn.terminalStatus = status
 
     if (this.shouldCloseConnectionAfterTurn(entry)) {
-      void this.closeConnection(entry)?.close()
+      // close() may be async on some drivers; swallow rejection so it can't become unhandled.
+      void Promise.resolve(this.closeConnection(entry)?.close()).catch((error) =>
+        logger.warn('Agent runtime connection close failed', { sessionId: entry.sessionId, error })
+      )
     }
 
-    if (entry.pendingMessages.hasPending()) {
+    if (entry.pendingTurns.length > 0) {
       this.scheduleNextTurn(entry)
     } else {
       this.refreshIdleTimer(entry)
@@ -319,6 +369,24 @@ export class AgentSessionRuntimeService extends BaseService {
     this.closeEntry(entry)
   }
 
+  /**
+   * Whether the session has a turn in flight or about to start: a non-terminal current turn,
+   * a next-turn drain in progress (`startingNextTurn`), or queued follow-ups. The dispatcher
+   * uses this — NOT `AiStreamManager.hasLiveStream` — to decide enqueue-vs-begin, because
+   * `hasLiveStream` is false during the inter-turn drain window while the entry is still
+   * mid-transition; a fresh dispatch trusting `hasLiveStream` there would clobber the drain via
+   * `beginTurn`.
+   */
+  isSessionBusy(sessionId: string): boolean {
+    const entry = this.entries.get(sessionId)
+    if (!entry) return false
+    return (
+      entry.startingNextTurn === true ||
+      entry.pendingTurns.length > 0 ||
+      (entry.currentTurn !== undefined && entry.currentTurn.terminalStatus === undefined)
+    )
+  }
+
   inspect(sessionId: string): AgentSessionRuntimeSnapshot | undefined {
     const entry = this.entries.get(sessionId)
     if (!entry) return undefined
@@ -329,7 +397,7 @@ export class AgentSessionRuntimeService extends BaseService {
       topicId: entry.topicId,
       assistantMessageId: turn?.assistantMessageId,
       status: entry.status,
-      pendingMessageCount: entry.pendingMessages.list().length,
+      pendingMessageCount: entry.pendingTurns.length,
       lastTerminalStatus: entry.lastTerminalStatus,
       resumeToken: entry.lastResumeToken,
       activeToolCount: turn?.activeToolIds.size ?? 0,
@@ -356,13 +424,31 @@ export class AgentSessionRuntimeService extends BaseService {
     toolApprovalRegistry.clear('agent-session-runtime-destroy')
   }
 
-  private async ensureConnection(entry: AgentSessionRuntimeEntry): Promise<void> {
-    if (entry.connection) return
+  private isCurrentEntry(entry: AgentSessionRuntimeEntry): boolean {
+    return this.entries.get(entry.sessionId) === entry
+  }
 
+  private async ensureConnection(entry: AgentSessionRuntimeEntry): Promise<boolean> {
+    if (!this.isCurrentEntry(entry)) return false
+    if (entry.connection) return true
+    // Share a single in-flight connect across concurrent callers so two streams opening at once
+    // can't each spin up a connection (the second would leak/clobber the first).
+    if (entry.connecting) return entry.connecting
+
+    const connecting = this.connect(entry).finally(() => {
+      if (entry.connecting === connecting) entry.connecting = undefined
+    })
+    entry.connecting = connecting
+    return connecting
+  }
+
+  private async connect(entry: AgentSessionRuntimeEntry): Promise<boolean> {
     const driver = runtimeDriverRegistry.getAgentSessionDriver(entry.agentType)
     if (!driver) throw new Error(`Unsupported agent runtime type: ${entry.agentType}`)
 
     await this.hydrateResumeToken(entry)
+    if (!this.isCurrentEntry(entry)) return false
+
     const connection = await driver.connect({
       sessionId: entry.sessionId,
       agentId: entry.agentId,
@@ -370,11 +456,19 @@ export class AgentSessionRuntimeService extends BaseService {
       resumeToken: entry.lastResumeToken,
       trace: entry.currentTurn?.trace
     })
+    if (!this.isCurrentEntry(entry)) {
+      void Promise.resolve(connection.close()).catch((error) =>
+        logger.warn('Agent runtime connection close failed', { sessionId: entry.sessionId, error })
+      )
+      return false
+    }
+
     entry.connection = connection
     entry.connectionLoop = this.runConnectionLoop(entry, connection).finally(() => {
       if (entry.connection === connection) entry.connection = undefined
       if (entry.connectionLoop) entry.connectionLoop = undefined
     })
+    return true
   }
 
   private async hydrateResumeToken(entry: AgentSessionRuntimeEntry): Promise<void> {
@@ -416,38 +510,54 @@ export class AgentSessionRuntimeService extends BaseService {
     const turn = entry.currentTurn
     if (turn?.controller && !turn.terminalStatus) {
       turn.controller.error(error)
-    } else {
+      // Mark terminal synchronously: the listener's markTurnTerminal arrives async (after the
+      // stream error propagates), so a trailing `chunk` event in the same connection loop would
+      // otherwise hit enqueueTurnChunk and throw on the now-errored controller.
+      turn.terminalStatus = 'error'
+    } else if (isAbortError(error)) {
+      // Expected when a turn was interrupted/closed — the connection ending is not a fault.
       logger.warn('Agent runtime connection ended without an active turn', { sessionId: entry.sessionId, error })
+    } else {
+      // No turn to surface this on, so a real runtime failure would otherwise vanish — log it loudly
+      // so the next reconnect-into-the-same-failure is at least traceable.
+      logger.error('Agent runtime connection ended without an active turn', { sessionId: entry.sessionId, error })
     }
   }
 
   private async admitTurn(entry: AgentSessionRuntimeEntry, turn: AgentSessionTurn): Promise<void> {
+    if (!this.isCurrentEntry(entry) || entry.currentTurn !== turn || turn.terminalStatus) return
     if (turn.admitted) return
     turn.admitted = true
     entry.status = 'active'
     await entry.connection?.send({ message: turn.userMessage })
-    if (entry.pendingMessages.hasPending()) {
+    if (entry.pendingTurns.length > 0) {
       queueMicrotask(() => this.requestInterruptWhenSafe(entry))
     }
   }
 
   private enqueueTurnChunk(entry: AgentSessionRuntimeEntry, turn: AgentSessionTurn, chunk: UIMessageChunk): void {
     const toolChunk = chunk as { type?: string; toolCallId?: string }
-    if (toolChunk.type === 'tool-call' && toolChunk.toolCallId) {
+    if ((toolChunk.type === 'tool-input-start' || toolChunk.type === 'tool-input-available') && toolChunk.toolCallId) {
       turn.activeToolIds.add(toolChunk.toolCallId)
-    } else if (toolChunk.type === 'tool-result' && toolChunk.toolCallId) {
+    } else if (
+      (toolChunk.type === 'tool-output-available' ||
+        toolChunk.type === 'tool-output-error' ||
+        toolChunk.type === 'tool-output-denied') &&
+      toolChunk.toolCallId
+    ) {
       turn.activeToolIds.delete(toolChunk.toolCallId)
     }
 
     turn.controller?.enqueue(chunk)
 
-    if (turn.activeToolIds.size === 0 && entry.pendingMessages.hasPending()) this.requestInterruptWhenSafe(entry)
+    if (turn.activeToolIds.size === 0 && entry.pendingTurns.length > 0) this.requestInterruptWhenSafe(entry)
   }
 
   private requestInterruptWhenSafe(entry: AgentSessionRuntimeEntry): void {
     const turn = entry.currentTurn
     if (!turn || turn.terminalStatus || !turn.admitted || turn.interruptRequested) return
-    if (turn.activeToolIds.size > 0) return
+    const canInterrupt = entry.connection?.canInterruptNow?.() ?? turn.activeToolIds.size === 0
+    if (!canInterrupt) return
     turn.interruptRequested = true
     this.interruptCurrentTurn(entry)
   }
@@ -459,6 +569,15 @@ export class AgentSessionRuntimeService extends BaseService {
       logger.warn('Agent runtime interrupt failed', { sessionId: entry.sessionId, error })
     })
     application.get('AiStreamManager').pauseRuntimeTurn(entry.topicId, 'agent-runtime-interrupt')
+  }
+
+  private stopTurn(entry: AgentSessionRuntimeEntry, intent: AgentTurnStopIntent): void {
+    const policy = STOP_POLICY[intent]
+    if (policy.closeSession) {
+      this.closeSession(entry.sessionId)
+      return
+    }
+    this.closeCurrentTurn(entry, policy.turnStatus)
   }
 
   private closeCurrentTurn(entry: AgentSessionRuntimeEntry, status: AgentSessionRuntimeTerminalStatus): void {
@@ -477,21 +596,27 @@ export class AgentSessionRuntimeService extends BaseService {
   private scheduleNextTurn(entry: AgentSessionRuntimeEntry): void {
     if (entry.startingNextTurn) return
     entry.startingNextTurn = true
+    // Keep `startingNextTurn` set for the WHOLE drain — `startNextTurn` spans a DB round-trip,
+    // and `isSessionBusy` relies on this flag so a concurrent dispatch landing in the inter-turn
+    // window enqueues instead of beginning a clobbering fresh turn. Clear it only once the drain
+    // settles (turn established, bailed, or errored).
     queueMicrotask(() => {
-      entry.startingNextTurn = false
-      void this.startNextTurn(entry).catch((error) => {
-        logger.error('Failed to start next agent runtime turn', { sessionId: entry.sessionId, error })
-      })
+      void this.startNextTurn(entry)
+        .catch((error) => {
+          logger.error('Failed to start next agent runtime turn', { sessionId: entry.sessionId, error })
+        })
+        .finally(() => {
+          entry.startingNextTurn = false
+        })
     })
   }
 
   private async startNextTurn(entry: AgentSessionRuntimeEntry): Promise<void> {
-    const nextMessage = entry.pendingMessages.list()[0]
+    const nextMessage = entry.pendingTurns.shift()
     if (!nextMessage) {
       this.refreshIdleTimer(entry)
       return
     }
-    entry.pendingMessages.remove(nextMessage.id)
 
     const { rootSpan, traceId, rootSpanId } = this.startRuntimeRootSpan(entry)
     let assistantMessage: Awaited<ReturnType<typeof agentSessionMessageService.saveMessage>>
@@ -510,6 +635,16 @@ export class AgentSessionRuntimeService extends BaseService {
       rootSpan.end()
       throw error
     }
+
+    // The DB save above yields the event loop; the session may have been torn down
+    // (shutdown / a fresh beginTurn) in the meantime. Re-check before mutating the entry,
+    // mirroring every other async method here — otherwise a dead entry gets resurrected
+    // into a doomed runtime turn with no backing agent connection.
+    if (!this.isCurrentEntry(entry)) {
+      rootSpan.end()
+      return
+    }
+
     const assistantMessageId = assistantMessage.id
 
     const turnId = crypto.randomUUID()
@@ -533,8 +668,7 @@ export class AgentSessionRuntimeService extends BaseService {
         trigger: 'submit-message',
         messageId: assistantMessageId,
         messages: createRuntimeSeedMessages(nextMessage, assistantMessageId),
-        runtime: { kind: 'agent-session', sessionId: entry.sessionId, turnId },
-        pendingMessages: entry.pendingMessages
+        runtime: { kind: 'agent-session', sessionId: entry.sessionId, turnId }
       },
       listeners: [
         this.createPersistenceListener(entry, nextMessage),
@@ -584,10 +718,13 @@ export class AgentSessionRuntimeService extends BaseService {
   }
 
   private shouldCloseConnectionAfterTurn(entry: AgentSessionRuntimeEntry): boolean {
-    return Boolean(entry.currentTurn?.trace && application.get('ClaudeCodeTraceBridgeService').isTraceModeEnabled())
+    return entry.connection?.shouldCloseAfterTurn?.() ?? false
   }
 
-  private createPersistenceListener(entry: AgentSessionRuntimeEntry, userMessage: Message): StreamListener {
+  private createPersistenceListener(
+    entry: AgentSessionRuntimeEntry,
+    userMessage: AgentSessionMessageEntity
+  ): StreamListener {
     const userText = extractMessageText(userMessage)
     return new PersistenceListener({
       topicId: entry.topicId,
@@ -606,9 +743,10 @@ export class AgentSessionRuntimeService extends BaseService {
   private refreshIdleTimer(entry: AgentSessionRuntimeEntry): void {
     this.clearIdleTimer(entry)
     entry.idleTimer = setTimeout(() => {
-      this.closeSession(entry.sessionId)
-      if (entry.lastResumeToken && !application.get('ClaudeCodeTraceBridgeService').isTraceModeEnabled()) {
-        void application.get('ClaudeCodeWarmQueryManager').prewarmAgentSession(entry.sessionId)
+      const { sessionId, agentType, lastResumeToken } = entry
+      this.closeSession(sessionId)
+      if (lastResumeToken) {
+        runtimeDriverRegistry.getAgentSessionDriver(agentType)?.onSessionIdle?.(sessionId)
       }
     }, DEFAULT_IDLE_TTL_MS)
     entry.idleTimer.unref?.()
@@ -630,13 +768,15 @@ export class AgentSessionRuntimeService extends BaseService {
   private closeEntry(entry: AgentSessionRuntimeEntry): void {
     this.clearIdleTimer(entry)
     this.closeCurrentTurn(entry, 'paused')
-    entry.pendingMessages.close()
+    entry.pendingTurns = []
 
     const connection = this.closeConnection(entry)
     entry.currentTurn = undefined
     entry.startingNextTurn = false
 
-    void connection?.close()
+    void Promise.resolve(connection?.close()).catch((error) =>
+      logger.warn('Agent runtime connection close failed', { sessionId: entry.sessionId, error })
+    )
   }
 
   private closeConnection(entry: AgentSessionRuntimeEntry): AgentRuntimeConnection | undefined {
@@ -647,7 +787,14 @@ export class AgentSessionRuntimeService extends BaseService {
   }
 }
 
-function createRuntimeSeedMessages(userMessage: Message, assistantMessageId: string): CherryUIMessage[] {
+function isAbortError(error: unknown): boolean {
+  return !!error && typeof error === 'object' && 'name' in error && (error as { name: unknown }).name === 'AbortError'
+}
+
+function createRuntimeSeedMessages(
+  userMessage: AgentSessionMessageEntity,
+  assistantMessageId: string
+): CherryUIMessage[] {
   return [
     {
       id: userMessage.id,
@@ -662,23 +809,26 @@ function createRuntimeSeedMessages(userMessage: Message, assistantMessageId: str
   ] as CherryUIMessage[]
 }
 
-function createSyntheticUserMessage(topicId: string): Message {
+function createSyntheticUserMessage(sessionId: string): AgentSessionMessageEntity {
   const now = new Date().toISOString()
   return {
     id: uuidv7(),
-    topicId,
-    parentId: null,
+    sessionId,
     role: 'user',
     data: { parts: [] },
     status: 'success',
     searchableText: '',
-    siblingsGroupId: 0,
+    modelId: null,
+    modelSnapshot: null,
+    traceId: null,
+    stats: null,
+    runtimeResumeToken: null,
     createdAt: now,
     updatedAt: now
-  } as Message
+  }
 }
 
-function extractMessageText(message: Message): string {
+function extractMessageText(message: AgentSessionMessageEntity): string {
   return (
     message.data?.parts
       ?.filter((part): part is { type: 'text'; text: string } => part.type === 'text' && 'text' in part)

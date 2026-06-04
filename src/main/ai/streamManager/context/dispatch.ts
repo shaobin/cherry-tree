@@ -7,6 +7,7 @@
 import { loggerService } from '@logger'
 import type { AiStreamOpenRequest, AiStreamOpenResponse, ApprovalDecision } from '@shared/ai/transport'
 
+import { isAgentSessionTopic } from '../../agentSession/topic'
 import { isAgentSessionWorkspaceError } from '../../runtime/claudeCode/settingsBuilder'
 import type { AiStreamManager } from '../AiStreamManager'
 import type { StreamListener } from '../types'
@@ -54,6 +55,17 @@ export async function dispatchStreamRequest(
 
   logger.debug('Dispatching stream request', { topicId: req.topicId, provider: provider.name })
 
+  // Steer a live chat turn by abort+restart. This MUST run before `prepareDispatch`:
+  // `abortAndAwait` settles the running turn and persists its partial as `paused`, so the
+  // history `prepareDispatch` reads from the DB includes the text the model was mid-producing.
+  // Agent sessions are not aborted (they enqueue a follow-up onto `pendingTurns`), so their
+  // liveness must still be observed by `prepareDispatch` below.
+  if (manager.hasLiveStream(req.topicId) && !isAgentSessionTopic(req.topicId)) {
+    await manager.abortAndAwait(req.topicId, 'steer-restart')
+  }
+
+  // Re-snapshot after the abort: chat is now evicted (false → fresh start); an agent-session
+  // stream is untouched (still true → enqueue/inject path).
   const hasLiveStream = manager.hasLiveStream(req.topicId)
   const prepared = await provider.prepareDispatch(subscriber, req, { hasLiveStream }).catch((error: unknown) => {
     if (isAgentSessionWorkspaceError(error)) {
@@ -83,6 +95,16 @@ export async function dispatchStreamRequest(
   const placeholderIds = prepared.models
     .map((m) => m.request.messageId)
     .filter((id): id is string => typeof id === 'string' && id.length > 0)
+
+  // Multi-model topics are persistent-only with a placeholder per model, so the
+  // filtered list must stay aligned with `executionIds`. Fail fast if a future
+  // multi-model provider ever returns a model without a messageId — silently
+  // dropping it would desync the renderer's per-execution bubble join.
+  if (prepared.isMultiModel && placeholderIds.length !== prepared.models.length) {
+    throw new Error(
+      `Multi-model dispatch produced ${placeholderIds.length} placeholderIds for ${prepared.models.length} models (topicId=${prepared.topicId})`
+    )
+  }
 
   return {
     mode: result.mode,

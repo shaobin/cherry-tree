@@ -27,11 +27,12 @@ import type { FileSchemas } from './files'
 import type { GroupSchemas } from './groups'
 import type { JobSchemas } from './jobs'
 import type { KnowledgeSchemas } from './knowledges'
-import type { MCPServerSchemas } from './mcpServers'
+import type { McpServerSchemas } from './mcpServers'
 import type { MessageSchemas } from './messages'
 import type { MiniAppSchemas } from './miniApps'
 import type { ModelSchemas } from './models'
 import type { NoteSchemas } from './notes'
+import type { PaintingsSchemas } from './paintings'
 import type { PinSchemas } from './pins'
 import type { PromptSchemas } from './prompts'
 import type { ProviderSchemas } from './providers'
@@ -61,9 +62,10 @@ export type ApiSchemas = AssertValidSchemas<
     TemporaryChatSchemas &
     ModelSchemas &
     ProviderSchemas &
+    PaintingsSchemas &
     TranslateSchemas &
     FileSchemas &
-    MCPServerSchemas &
+    McpServerSchemas &
     KnowledgeSchemas &
     MiniAppSchemas &
     NoteSchemas &

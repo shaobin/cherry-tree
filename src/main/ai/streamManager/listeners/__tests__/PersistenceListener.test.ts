@@ -132,7 +132,8 @@ describe('PersistenceListener + TemporaryChatBackend', () => {
       timeCompletionMs: 1501
     })
     // `timeThinkingMs` is intentionally not projected: wall-clock reasoning
-    // may include interleaved tool execution. See stream-stats-followup TODO.
+    // may include interleaved tool execution. See the TODO(message-stats-redesign)
+    // rework in src/shared/data/types/message.ts.
     expect(payload.stats).not.toHaveProperty('timeThinkingMs')
   })
 
@@ -227,6 +228,40 @@ describe('PersistenceListener + TemporaryChatBackend', () => {
 
     const payload = appendMessageMock.mock.calls[0][1]
     expect(payload.stats).toBeUndefined()
+  })
+
+  it('normalizes markdown citations before persisting successful assistant messages', async () => {
+    const listener = makeListener()
+    const finalMessage = {
+      id: 'msg-citations',
+      role: 'assistant',
+      parts: [
+        {
+          type: 'text',
+          text: [
+            '推荐选择：pandas + openpyxl [1][2]，EPPlus [9]。',
+            '',
+            '## 参考文献',
+            '',
+            '[1] Gazoni, E., & Clark, C. (2010). *openpyxl: A Python library*. https://openpyxl.readthedocs.io/',
+            '',
+            '[2] McKinney, W. (2010). *Data Structures for Statistical Computing in Python*.',
+            '',
+            '[9] EPPlus Software. (2009). *EPPlus: Create advanced Excel spreadsheets using .NET*. https://github.com/EPPlusSoftware/EPPlus'
+          ].join('\n')
+        }
+      ]
+    } as unknown as CherryUIMessage
+
+    await listener.onDone({ finalMessage, status: 'success' })
+
+    const payload = appendMessageMock.mock.calls[0][1]
+    const textPart = payload.data.parts[0]
+    expect(textPart.providerMetadata.cherry.references[0].content.results).toMatchObject([
+      { number: 1, url: 'https://openpyxl.readthedocs.io/' },
+      { number: 2, url: '' },
+      { number: 9, url: 'https://github.com/EPPlusSoftware/EPPlus' }
+    ])
   })
 
   it('multi-model filter: skips events from a different execution', async () => {

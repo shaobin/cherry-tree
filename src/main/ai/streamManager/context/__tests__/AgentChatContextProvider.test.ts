@@ -11,7 +11,9 @@ const mocks = vi.hoisted(() => ({
   maybeRenameAgentSession: vi.fn(),
   applicationGet: vi.fn(),
   spanCacheSetTopicId: vi.fn(),
-  runtimeBeginTurn: vi.fn()
+  runtimeBeginTurn: vi.fn(),
+  runtimeEnqueueUserMessage: vi.fn(),
+  runtimeIsSessionBusy: vi.fn()
 }))
 
 vi.mock('@data/services/SessionService', () => ({
@@ -81,20 +83,27 @@ describe('AgentChatContextProvider', () => {
     mocks.saveMessages.mockResolvedValue(undefined)
     mocks.applicationGet.mockImplementation((name: string) => {
       if (name === 'SpanCacheService') return { setTopicId: mocks.spanCacheSetTopicId }
-      if (name === 'AgentSessionRuntimeService') return { beginTurn: mocks.runtimeBeginTurn }
+      if (name === 'AgentSessionRuntimeService') {
+        return {
+          beginTurn: mocks.runtimeBeginTurn,
+          enqueueUserMessage: mocks.runtimeEnqueueUserMessage,
+          isSessionBusy: mocks.runtimeIsSessionBusy
+        }
+      }
       throw new Error(`Unexpected application.get(${name})`)
     })
     mocks.runtimeBeginTurn.mockReturnValue({
-      pendingMessages: { kind: 'runtime-pending-messages' },
       listeners: [makeSubscriber('runtime:persistence'), makeSubscriber('runtime:terminal')],
       turnId: 'turn-1'
     })
+    mocks.runtimeIsSessionBusy.mockReturnValue(false)
   })
 
   it('prepares fresh agent-session dispatch through the long-lived runtime service', async () => {
     const subscriber = makeSubscriber()
+    mocks.runtimeIsSessionBusy.mockReturnValue(false)
 
-    const prepared = await provider.prepareDispatch(subscriber, openReq(), { hasLiveStream: false })
+    const prepared = await provider.prepareDispatch(subscriber, openReq())
 
     expect(mocks.saveMessages).toHaveBeenCalledOnce()
     expect(mocks.saveMessage).not.toHaveBeenCalled()
@@ -113,7 +122,6 @@ describe('AgentChatContextProvider', () => {
       sessionId: 'session-1',
       turnId: 'turn-1'
     })
-    expect(prepared.models[0].request.pendingMessages).toEqual({ kind: 'runtime-pending-messages' })
     expect(prepared.models[0].request.messages).toEqual([
       { id: expect.any(String), role: 'user', parts: [{ type: 'text', text: 'hello' }] },
       { id: expect.any(String), role: 'assistant', parts: [] }
@@ -126,7 +134,7 @@ describe('AgentChatContextProvider', () => {
       agentType: 'claude-code',
       modelId: 'anthropic::claude-sonnet',
       assistantMessageId: prepared.models[0].request.messageId,
-      userMessage: prepared.userMessage,
+      userMessage: expect.objectContaining({ id: prepared.userMessageId, role: 'user', sessionId: 'session-1' }),
       traceId: savedMessages[1].traceId,
       rootSpanId: expect.any(String)
     })
@@ -139,14 +147,19 @@ describe('AgentChatContextProvider', () => {
 
   it('prepares live inject without creating a new runtime turn or assistant placeholder', async () => {
     const subscriber = makeSubscriber()
+    mocks.runtimeIsSessionBusy.mockReturnValue(true)
 
-    const prepared = await provider.prepareDispatch(subscriber, openReq(), { hasLiveStream: true })
+    const prepared = await provider.prepareDispatch(subscriber, openReq())
 
     expect(mocks.saveMessage).toHaveBeenCalledOnce()
     expect(mocks.saveMessages).not.toHaveBeenCalled()
     expect(mocks.runtimeBeginTurn).not.toHaveBeenCalled()
+    expect(mocks.runtimeEnqueueUserMessage).toHaveBeenCalledWith(
+      'session-1',
+      expect.objectContaining({ role: 'user', sessionId: 'session-1' })
+    )
     expect(prepared.models).toEqual([])
-    expect(prepared.userMessage?.role).toBe('user')
+    expect(prepared.userMessageId).toEqual(expect.any(String))
     expect(prepared.listeners).toEqual([subscriber])
   })
 
@@ -154,7 +167,7 @@ describe('AgentChatContextProvider', () => {
     runtimeDriverRegistry.clearForTest()
     mocks.getAgent.mockResolvedValue({ id: 'agent-1', type: 'custom-runtime', model: 'anthropic::claude-sonnet' })
 
-    await expect(provider.prepareDispatch(makeSubscriber(), openReq(), { hasLiveStream: false })).rejects.toThrow(
+    await expect(provider.prepareDispatch(makeSubscriber(), openReq())).rejects.toThrow(
       'Unsupported agent runtime type: custom-runtime'
     )
     expect(mocks.saveMessage).not.toHaveBeenCalled()

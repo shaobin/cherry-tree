@@ -20,6 +20,33 @@ describe('AgentSessionMessageService', () => {
     vi.restoreAllMocks()
   })
 
+  describe('findPendingAssistantMessageIds + markMessagesError (boot reconcile)', () => {
+    it('finds only pending assistant rows and resolves them to error', async () => {
+      const PENDING = '018f6ed6-73b8-7f40-8d0d-9bb2f8f1d010'
+      const DONE = '018f6ed6-73b8-7f40-8d0d-9bb2f8f1d011'
+      const PENDING_USER = '018f6ed6-73b8-7f40-8d0d-9bb2f8f1d012'
+      await agentSessionMessageService.saveMessage({
+        sessionId: SESSION_ID,
+        message: { id: PENDING, role: 'assistant', status: 'pending', data: { parts: [] } }
+      })
+      await agentSessionMessageService.saveMessage({
+        sessionId: SESSION_ID,
+        message: { id: DONE, role: 'assistant', status: 'success', data: { parts: [{ type: 'text', text: 'done' }] } }
+      })
+      await agentSessionMessageService.saveMessage({
+        sessionId: SESSION_ID,
+        message: { id: PENDING_USER, role: 'user', status: 'pending', data: { parts: [{ type: 'text', text: 'q' }] } }
+      })
+
+      expect(await agentSessionMessageService.findPendingAssistantMessageIds()).toEqual([PENDING])
+
+      await agentSessionMessageService.markMessagesError([PENDING])
+      expect(await agentSessionMessageService.findPendingAssistantMessageIds()).toEqual([])
+      const [row] = await dbh.db.select().from(agentSessionMessageTable).where(eq(agentSessionMessageTable.id, PENDING))
+      expect(row.status).toBe('error')
+    })
+  })
+
   it('creates messages with service-owned audit timestamps', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000)
 
@@ -36,9 +63,11 @@ describe('AgentSessionMessageService', () => {
       .select()
       .from(agentSessionMessageTable)
       .where(eq(agentSessionMessageTable.id, USER_MESSAGE_ID))
+    const [session] = await dbh.db.select().from(agentSessionTable).where(eq(agentSessionTable.id, SESSION_ID))
 
     expect(row.createdAt).toBe(1_700_000_000_000)
     expect(row.updatedAt).toBe(1_700_000_000_000)
+    expect(session.updatedAt).toBe(1_700_000_000_000)
     expect(saved.createdAt).toBe('2023-11-14T22:13:20.000Z')
     expect(saved.updatedAt).toBe('2023-11-14T22:13:20.000Z')
   })
@@ -67,9 +96,11 @@ describe('AgentSessionMessageService', () => {
       .select()
       .from(agentSessionMessageTable)
       .where(eq(agentSessionMessageTable.id, USER_MESSAGE_ID))
+    const [session] = await dbh.db.select().from(agentSessionTable).where(eq(agentSessionTable.id, SESSION_ID))
 
     expect(row.createdAt).toBe(1_700_000_000_000)
     expect(row.updatedAt).toBe(1_700_000_000_500)
+    expect(session.updatedAt).toBe(1_700_000_000_500)
     expect(updated.createdAt).toBe(created.createdAt)
     expect(updated.updatedAt).toBe('2023-11-14T22:13:20.500Z')
   })
@@ -95,10 +126,12 @@ describe('AgentSessionMessageService', () => {
     })
 
     const rows = await dbh.db.select().from(agentSessionMessageTable)
+    const [session] = await dbh.db.select().from(agentSessionTable).where(eq(agentSessionTable.id, SESSION_ID))
 
     expect(rows).toHaveLength(2)
     expect(rows.map((row) => row.createdAt)).toEqual([1_700_000_001_000, 1_700_000_001_000])
     expect(rows.map((row) => row.updatedAt)).toEqual([1_700_000_001_000, 1_700_000_001_000])
+    expect(session.updatedAt).toBe(1_700_000_001_000)
   })
 
   it('keeps searchable_text and FTS index in sync from message data', async () => {

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { loggerService } from '@logger'
 import { application } from '@main/core/application'
 import { BaseService, Injectable, Phase, ServicePhase } from '@main/core/lifecycle'
+import { messageService } from '@main/data/services/MessageService'
 import { withIdleTimeout } from '@main/utils/withIdleTimeout'
 import { context as otelContext, type Span, SpanStatusCode, trace } from '@opentelemetry/api'
 import type {
@@ -10,19 +11,21 @@ import type {
   AiStreamAttachRequest,
   AiStreamAttachResponse,
   AiStreamDetachRequest,
-  AiStreamOpenRequest
+  AiStreamOpenRequest,
+  AiStreamOpenResponse
 } from '@shared/ai/transport'
 import { DEFAULT_TIMEOUT } from '@shared/config/constant'
-import type { CherryMessagePart, Message } from '@shared/data/types/message'
+import type { Message } from '@shared/data/types/message'
 import type { UniqueModelId } from '@shared/data/types/model'
 import { IpcChannel } from '@shared/IpcChannel'
 import { type SerializedError, serializeError } from '@shared/types/error'
 import { type UIMessageChunk } from 'ai'
+import * as z from 'zod'
 
-import { PendingMessageQueue } from '../runtime/aiSdk/loop/PendingMessageQueue'
 import type { AiStreamRequest } from '../types/requests'
 import { buildCompactReplay } from './buildCompactReplay'
-import { dispatchStreamRequest } from './context'
+import { dispatchStreamRequest, type MainDispatchRequest } from './context'
+import { KeyedMutex } from './KeyedMutex'
 import { createChatStreamLifecycle, promptStreamLifecycle, type StreamLifecycle } from './lifecycle'
 import { WebContentsListener } from './listeners/WebContentsListener'
 import { pipeStreamLoop } from './pipeStreamLoop'
@@ -39,6 +42,23 @@ import type {
 } from './types'
 
 const logger = loggerService.withContext('AiStreamManager')
+
+// ── IPC boundary validation ─────────────────────────────────────────
+// Renderer payloads are untrusted; reject malformed shapes before they
+// reach dispatch/attach. `safeParse` keeps the handlers free of throws on
+// the common path and lets us return/throw a sanitized error.
+
+/** Every stream channel keys on a non-empty `topicId`. */
+const TopicIdRequestSchema = z.object({ topicId: z.string().min(1) })
+
+/** `Ai_Stream_Open` — validates the discriminated trigger and its required fields. */
+const StreamOpenRequestSchema = z.intersection(
+  TopicIdRequestSchema,
+  z.discriminatedUnion('trigger', [
+    z.object({ trigger: z.literal('submit-message'), userMessageParts: z.array(z.unknown()) }),
+    z.object({ trigger: z.literal('regenerate-message'), parentAnchorId: z.string().min(1) })
+  ])
+)
 
 /** Idempotent: subsequent calls no-op because `exec.rootSpan` is cleared. */
 function endRootSpan(exec: StreamExecution, outcome: 'ok' | 'aborted' | 'error', error?: SerializedError): void {
@@ -74,7 +94,7 @@ export interface SendInput {
   models: ReadonlyArray<SendModelSpec>
   /** Upserted by id. */
   listeners: StreamListener[]
-  /** Follow-up message fanned out to every execution queue on the inject path. Ignored on `started`. */
+  /** Persisted user row for the turn. Not consumed by `send()`; callers carry it for their own bookkeeping. */
   userMessage?: Message
   siblingsGroupId?: number
   /** Defaults to chat lifecycle. `streamPrompt` passes `promptStreamLifecycle`. */
@@ -82,7 +102,7 @@ export interface SendInput {
 }
 
 export interface SendResult {
-  /** `started` = freshly launched executions; `injected` = pushed onto running executions. */
+  /** `started` = freshly launched executions; `injected` = listeners attached to a running stream. */
   mode: 'started' | 'injected'
   /** `started` → fresh ids; `injected` → ids already running on the topic. */
   executionIds: UniqueModelId[]
@@ -105,7 +125,6 @@ export interface ExecutionSnapshot {
   readonly status: StreamExecution['status']
   /** Observer-only — execution's own `AbortController.signal`. */
   readonly abortSignal: AbortSignal
-  readonly pendingMessageCount: number
   readonly bufferedChunkCount: number
   readonly droppedChunks: number
   readonly siblingsGroupId?: number
@@ -136,29 +155,6 @@ function errorFromStreamChunk(errorText: string): SerializedError {
   return { name: 'StreamError', message: errorText, stack: null }
 }
 
-function createInjectedUserMessage(topicId: string, models: ReadonlyArray<SendModelSpec>): Message | undefined {
-  for (const model of models) {
-    const lastUserMessage = [...(model.request.messages ?? [])].reverse().find((message) => message.role === 'user')
-    if (!lastUserMessage) continue
-
-    const parts = (lastUserMessage.parts ?? []) as CherryMessagePart[]
-    const now = new Date().toISOString()
-    return {
-      id: lastUserMessage.id ?? randomUUID(),
-      topicId,
-      parentId: null,
-      role: 'user',
-      data: { parts },
-      searchableText: '',
-      status: 'success',
-      siblingsGroupId: 0,
-      createdAt: now,
-      updatedAt: now
-    }
-  }
-  return undefined
-}
-
 function ensureTerminalFinalMessage(exec: StreamExecution): CherryUIMessage {
   if (exec.finalMessage) return exec.finalMessage
 
@@ -183,6 +179,9 @@ function ensureTerminalFinalMessage(exec: StreamExecution): CherryUIMessage {
 @ServicePhase(Phase.WhenReady)
 export class AiStreamManager extends BaseService {
   private readonly activeStreams = new Map<string, ActiveStream>()
+  /** Serialises `prepareDispatch → send` per topic so concurrent `Ai_Stream_Open` can't race
+   *  the `hasLiveStream` snapshot and orphan a PENDING placeholder row. */
+  private readonly dispatchLock = new KeyedMutex()
   private readonly config: AiStreamManagerConfig
   /** Constructed once and reused — `dispatchStreamRequest` passes it through `send()`. */
   readonly chatLifecycle: StreamLifecycle
@@ -194,24 +193,92 @@ export class AiStreamManager extends BaseService {
   }
 
   protected async onInit(): Promise<void> {
-    this.ipcHandle(IpcChannel.Ai_Stream_Open, async (event, req: AiStreamOpenRequest) => {
+    // Resolve crash-orphaned PENDING rows before any new stream can be opened — at boot the
+    // in-memory registry is empty, so every still-`pending` assistant row is stale.
+    await this.reconcileStalePendingMessages()
+
+    this.ipcHandle(IpcChannel.Ai_Stream_Open, async (event, rawReq: unknown) => {
+      const parsed = StreamOpenRequestSchema.safeParse(rawReq)
+      if (!parsed.success) {
+        logger.warn('Ai_Stream_Open rejected: invalid request', { issues: parsed.error.issues })
+        throw new Error('Invalid Ai_Stream_Open request')
+      }
+      const req = rawReq as AiStreamOpenRequest
       const subscriber = new WebContentsListener(event.sender, req.topicId)
-      return dispatchStreamRequest(this, subscriber, req)
+      return this.dispatch(subscriber, req)
     })
 
-    this.ipcHandle(IpcChannel.Ai_Stream_Attach, (event, req: AiStreamAttachRequest) => {
-      return this.attach(event.sender, req)
+    this.ipcHandle(IpcChannel.Ai_Stream_Attach, (event, rawReq: unknown): AiStreamAttachResponse => {
+      const parsed = TopicIdRequestSchema.safeParse(rawReq)
+      if (!parsed.success) {
+        logger.warn('Ai_Stream_Attach rejected: invalid topicId', { issues: parsed.error.issues })
+        return { status: 'not-found' }
+      }
+      return this.attach(event.sender, rawReq as AiStreamAttachRequest)
     })
 
-    this.ipcHandle(IpcChannel.Ai_Stream_Detach, (event, req: AiStreamDetachRequest) => {
-      this.detach(event.sender, req)
+    this.ipcHandle(IpcChannel.Ai_Stream_Detach, (event, rawReq: unknown) => {
+      const parsed = TopicIdRequestSchema.safeParse(rawReq)
+      if (!parsed.success) {
+        logger.warn('Ai_Stream_Detach rejected: invalid topicId', { issues: parsed.error.issues })
+        return
+      }
+      this.detach(event.sender, rawReq as AiStreamDetachRequest)
     })
 
-    this.ipcHandle(IpcChannel.Ai_Stream_Abort, (_, req: AiStreamAbortRequest) => {
-      this.abort(req.topicId, 'user-requested')
+    this.ipcHandle(IpcChannel.Ai_Stream_Abort, (_, rawReq: unknown) => {
+      const parsed = TopicIdRequestSchema.safeParse(rawReq)
+      if (!parsed.success) {
+        logger.warn('Ai_Stream_Abort rejected: invalid topicId', { issues: parsed.error.issues })
+        return
+      }
+      this.abort((rawReq as AiStreamAbortRequest).topicId, 'user-requested')
     })
 
     logger.info('AiStreamManager initialized')
+  }
+
+  /**
+   * Single locked dispatch entry point for chat streams. Both `Ai_Stream_Open`
+   * and the tool-approval continue path (`AiService.Ai_ToolApproval_Respond`)
+   * route through here so the per-topic `dispatchLock` serialises every dispatch
+   * on a topic — not just opens. `prepareDispatch` is async and writes a PENDING
+   * placeholder off a `hasLiveStream` snapshot; without one lock covering both
+   * entry points, a concurrent open and approval-continue on the same topic could
+   * both see "no live stream" and orphan a row.
+   */
+  dispatch(subscriber: StreamListener, req: MainDispatchRequest): Promise<AiStreamOpenResponse> {
+    return this.withDispatchLock(req.topicId, () => dispatchStreamRequest(this, subscriber, req))
+  }
+
+  /**
+   * Run `fn` under the per-topic dispatch lock. The sole accessor of `dispatchLock`,
+   * so every dispatch entry point serialises through one place: `dispatch()` (the chat
+   * `Ai_Stream_Open` + approval-continue paths) and `startAgentSessionRun` (scheduler /
+   * channel-inbound agent-session runs), which can't use `dispatch()` because it carries
+   * extra listeners. Holding the same per-topic lock around their `hasLiveStream →
+   * prepareDispatch → send` window stops two runs on one topic from both seeing "no live
+   * stream" and orphaning a PENDING placeholder.
+   */
+  withDispatchLock<T>(topicId: string, fn: () => Promise<T>): Promise<T> {
+    return this.dispatchLock.runExclusive(topicId, fn)
+  }
+
+  /**
+   * Resolve assistant rows a prior main-process crash left stuck in `pending`. The streaming
+   * loop persists a terminal status only when it settles; if the process died mid-stream the
+   * row stays `pending` forever and the UI shows a frozen "thinking" bubble. Runs once at boot,
+   * before the open handler is registered, so it can never race a freshly created placeholder.
+   */
+  private async reconcileStalePendingMessages(): Promise<void> {
+    try {
+      const stale = await messageService.findPendingAssistantMessages()
+      if (stale.length === 0) return
+      logger.info('Reconciling crash-orphaned pending assistant messages', { count: stale.length })
+      await messageService.markMessagesError(stale.map((message) => message.id))
+    } catch (error) {
+      logger.error('Failed to reconcile stale pending messages', { error })
+    }
   }
 
   /**
@@ -244,25 +311,20 @@ export class AiStreamManager extends BaseService {
   // ── Public: unified send ──────────────────────────────────────────
 
   /**
-   * Single entry point. Live topic → inject (push `userMessage` to every
-   * execution queue, upsert listeners, `models` ignored). Otherwise →
-   * start (evict any grace-period stream, launch one execution per
-   * `models` entry). Multi-model is detected from `models.length > 1`.
+   * Single entry point. Live topic → inject (upsert listeners onto the
+   * running stream, `models` ignored). Otherwise → start (evict any
+   * grace-period stream, launch one execution per `models` entry).
+   * Multi-model is detected from `models.length > 1`.
    */
   send(input: SendInput): SendResult {
     const existing = this.activeStreams.get(input.topicId)
 
     if (existing && isLiveStatus(existing.status)) {
-      // Fan the message out per execution so each runtime consumer sees it.
-      const injectedMessage = input.userMessage ?? createInjectedUserMessage(input.topicId, input.models)
-      if (injectedMessage) {
-        for (const exec of existing.executions.values()) exec.pendingMessages.push(injectedMessage)
-      }
+      // Only agent sessions reach send() while live: the dispatcher aborts+evicts a
+      // live chat turn before re-dispatching, and an agent-session follow-up was
+      // already enqueued by its provider. Just attach the new subscriber.
       for (const listener of input.listeners) this.addListener(input.topicId, listener)
-      return {
-        mode: 'injected',
-        executionIds: [...existing.executions.keys()]
-      }
+      return { mode: 'injected', executionIds: [...existing.executions.keys()] }
     }
 
     // Evict any grace-period stream so two streams never coexist on one topic.
@@ -333,14 +395,6 @@ export class AiStreamManager extends BaseService {
       listeners: Array.isArray(input.listener) ? input.listener : [input.listener],
       lifecycle: promptStreamLifecycle
     })
-  }
-
-  /** Returns false if the topic has no live stream. */
-  injectMessage(topicId: string, message: Message): boolean {
-    const stream = this.activeStreams.get(topicId)
-    if (!stream || !isLiveStatus(stream.status)) return false
-    for (const exec of stream.executions.values()) exec.pendingMessages.push(message)
-    return true
   }
 
   startRuntimeTurn(input: StartRuntimeTurnInput): SendResult {
@@ -415,13 +469,23 @@ export class AiStreamManager extends BaseService {
     if (!stream || !isLiveStatus(stream.status)) return
     logger.info('Aborting stream', { topicId, reason })
     for (const exec of stream.executions.values()) {
-      exec.pendingMessages.close()
       if (exec.status === 'streaming') {
         exec.status = 'aborted'
         exec.abortController.abort(reason)
       }
     }
     stream.status = 'aborted'
+  }
+
+  /** Abort a live turn and wait for its executions to fully settle (persist as
+   *  paused) before the caller re-dispatches — used by the dispatcher to restart
+   *  a chat turn when a new message arrives mid-stream. */
+  async abortAndAwait(topicId: string, reason: string): Promise<void> {
+    const stream = this.activeStreams.get(topicId)
+    if (!stream || !isLiveStatus(stream.status)) return
+    this.abort(topicId, reason)
+    await Promise.allSettled([...stream.executions.values()].map((exec) => exec.loopPromise))
+    this.evictStream(topicId)
   }
 
   // ── Execution loop callbacks ──────────────────────────────────────
@@ -573,7 +637,6 @@ export class AiStreamManager extends BaseService {
         modelId: exec.modelId,
         status: exec.status,
         abortSignal: exec.abortController.signal,
-        pendingMessageCount: exec.pendingMessages.list().length,
         bufferedChunkCount: exec.buffer.length,
         droppedChunks: exec.droppedChunks,
         siblingsGroupId: exec.siblingsGroupId,
@@ -674,7 +737,6 @@ export class AiStreamManager extends BaseService {
     siblingsGroupId?: number,
     rootSpan?: Span
   ): StreamExecution {
-    const pendingMessages = request.pendingMessages ?? new PendingMessageQueue()
     // `loopPromise` is overwritten right after launch; initialise to a resolved sentinel
     // so the `exec` object reference is stable inside the arrow function below.
     const exec: StreamExecution = {
@@ -682,7 +744,6 @@ export class AiStreamManager extends BaseService {
       anchorMessageId: request.messageId,
       abortController: new AbortController(),
       status: 'streaming',
-      pendingMessages,
       buffer: [],
       droppedChunks: 0,
       siblingsGroupId,
@@ -690,14 +751,13 @@ export class AiStreamManager extends BaseService {
       loopPromise: Promise.resolve(),
       rootSpan
     }
-    const requestWithQueue: AiStreamRequest = { ...request, pendingMessages }
 
     const launchLoop = rootSpan
       ? () =>
           otelContext.with(trace.setSpan(otelContext.active(), rootSpan), () =>
-            this.runExecutionLoop(topicId, modelId, requestWithQueue, exec)
+            this.runExecutionLoop(topicId, modelId, request, exec)
           )
-      : () => this.runExecutionLoop(topicId, modelId, requestWithQueue, exec)
+      : () => this.runExecutionLoop(topicId, modelId, request, exec)
 
     exec.loopPromise = launchLoop().catch((err) => {
       // Defensive funnel for sync throws (e.g. `streamText` rejects before returning a stream).
@@ -768,7 +828,12 @@ export class AiStreamManager extends BaseService {
       return
     }
 
-    if (signal.aborted && exec.status === 'aborted') {
+    if (signal.aborted) {
+      // The idle-timeout path aborts `exec.abortController` directly (via `withIdleTimeout`)
+      // without going through `abort()`, so `exec.status` is still 'streaming' on this clean
+      // exit. Promote it so the truncated reply is persisted as `paused`, not `success`
+      // (onExecutionPaused is a no-op unless status is 'aborted').
+      if (exec.status === 'streaming') exec.status = 'aborted'
       await this.onExecutionPaused(topicId, modelId)
     } else if (result.streamErrorText !== undefined) {
       await this.onExecutionError(topicId, modelId, errorFromStreamChunk(result.streamErrorText))

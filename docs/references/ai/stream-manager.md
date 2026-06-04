@@ -5,8 +5,8 @@
 `AiStreamManager` is the Main-process **active-stream registry** and the
 broker for every stream event. It owns the full life cycle of an AI
 streaming reply — from `sendMessages` until the assistant turn finishes
-persisting — including multicast fan-out, reconnect, abort, mid-stream
-message injection, and persistence triggering.
+persisting — including multicast fan-out, reconnect, abort, abort-and-restart
+steering, and persistence triggering.
 
 The renderer no longer holds a direct reference to the stream. Closing a
 window does not abort the stream; it continues on Main and persists
@@ -17,44 +17,22 @@ manager replays any chunks that landed in between.
 "streaming" is one phase of a topic, and every subscriber on a topic is
 equal — there is no "owner" window.
 
-## What it solves
+## Why it exists
 
-The v1 stream was a single-use pipeline: renderer IPC → `AiService`
-coupled to `event.sender` → per-chunk `wc.send` → release on end. Three
-structural problems:
+v1 ran the stream lifecycle, fan-out, and persistence on the **renderer**,
+which produced three structural bug classes:
 
-### 1. Stream life cycle bound to the window
+- **Window-bound lifecycle** — unmounting the chat (topic switch, window
+  close, route change) cancelled the transport stream, which aborted the
+  upstream request and dropped the in-flight reply.
+- **No reconnect** — `reconnectToStream()` always returned `null`, so
+  returning to a topic lost live progress until the row hit the DB.
+- **Renderer-owned persistence** — the DB write lived in the renderer, so a
+  crash/close between stream-end and commit lost the reply.
 
-AI SDK's `useChat` holds the `Chat` instance in a `useRef`, which holds
-the transport's `ReadableStream`. When a React component unmounts:
-
-1. The `Chat` ref is GC'd along with the component.
-2. The transport's `ReadableStream` loses its consumer and fires `cancel()`.
-3. Main's stream pipeline sees the reader cancel and aborts the upstream
-   AI request via the `AbortSignal`.
-4. The in-flight reply is discarded; nothing persists.
-
-Observable: switching topics, closing windows, or route changes silently
-drop the in-flight reply.
-
-### 2. No reconnect
-
-The renderer's `IpcChatTransport.reconnectToStream()` always returned
-`null`. AI SDK's `useChat` calls it on mount to check for an "in-flight
-stream"; `null` means "no active stream for this topic".
-
-Observable: leaving and returning to a topic loses live progress even
-when Main is still generating — the user has to wait until the row
-lands in the DB.
-
-### 3. Persistence on the renderer side
-
-`ChatSessionManager.handleFinish` (~440 lines on the renderer) owned the
-DB write. Its survival depended on the window — a renderer crash, window
-close, or page refresh between stream-end and DB-commit lost the reply.
-
-**Goal.** Stream life cycle, multicast fan-out, and persistence move to
-Main. The renderer's only job is rendering chunks.
+**Goal:** move stream lifecycle, multicast fan-out, and persistence to Main;
+the renderer's only job is rendering chunks. The sections below are the
+reference for that Main-side design.
 
 ## Architecture
 
@@ -62,9 +40,9 @@ Main. The renderer's only job is rendering chunks.
 ┌──────────────── Renderer ────────────────────────────────────┐
 │                                                              │
 │  useChat({ id: topicId, transport: IpcChatTransport })       │
-│    ├─ sendMessages   → Ai_Stream_Open  (topicId, parts, parentAnchorId)
-│    ├─ reconnect      → Ai_Stream_Attach ({ topicId })        │
-│    └─ cancel         → Ai_Stream_Abort  ({ topicId })        │
+│    ├─ sendMessages   → Ai_Stream_Open  (topicId, trigger, userMessageParts, …)
+│    ├─ reconnectToStream → Ai_Stream_Attach ({ topicId })     │
+│    └─ abort signal   → Ai_Stream_Abort  ({ topicId })        │
 │                                                              │
 │  History:           useQuery('/topics/:id/messages')         │
 │  Topic-level state: useTopicStreamStatus → shared cache       │
@@ -83,7 +61,6 @@ Main. The renderer's only job is rendering chunks.
 │  │   listeners:  Map<listenerId, StreamListener>          │  │
 │  │   executions: Map<modelId, StreamExecution>            │  │
 │  │     ├─ abortController / status                        │  │
-│  │     ├─ pendingMessages (per-execution queue)           │  │
 │  │     └─ buffer (ring) + droppedChunks                   │  │
 │  │   lifecycle: StreamLifecycle  (chat or prompt)         │  │
 │  └────────────────────────────────────────────────────────┘  │
@@ -183,13 +160,12 @@ Choose by **consumer / producer fanout**:
 ```
 src/main/ai/
 ├── AiService.ts                       lifecycle service: streamText + non-streaming IPC gateway
-└── agent/
-    └── loop/
-        └── PendingMessageQueue.ts     injected-message queue (drain + AsyncIterable consumption)
+└── runtime/aiSdk/
+    └── Agent.ts                       single-pass `Agent.stream` wrapper (see Agent Loop)
 
 src/main/ai/streamManager/
 ├── AiStreamManager.ts                 the registry + execution loop + multicast
-├── pipeStreamLoop.ts                  shared chunk-pipe primitive (used by chat loop AND AiService.runPromptStream)
+├── pipeStreamLoop.ts                  shared chunk-pipe primitive (used by AiStreamManager.runExecutionLoop)
 ├── buildCompactReplay.ts              attach-time chunk compaction (merge text-delta / reasoning-delta)
 ├── types.ts                           ActiveStream / StreamExecution / StreamListener / timings
 ├── index.ts                           barrel
@@ -223,7 +199,7 @@ src/main/ai/streamManager/
         └── TranslationBackend.ts      attach `data-translation` part to a target message
 ```
 
-Agent session persistence is implemented under `agent-session/persistence`
+Agent session persistence is implemented under `agentSession/persistence`
 because it writes the agent-session domain tables.
 
 ## StreamListener interface
@@ -256,7 +232,7 @@ write paths per status.
 | Listener | Role | id | isAlive |
 |---|---|---|---|
 | **WebContentsListener** | chunks → renderer window | `wc:${wc.id}:${topicId}` | `!wc.isDestroyed()` |
-| **PersistenceListener** | terminal write via strategy | `persistence:${backendKind}:${topicId}:${modelId}` | always `true` |
+| **PersistenceListener** | terminal write via strategy | `persistence:${backendKind}:${topicId}:${modelId ?? 'default'}` | always `true` |
 | **TraceFlushListener** | terminal trace-cache flush | `persistence:trace:${topicId}` | always `true` |
 | **ChannelAdapterListener** | text → IM platform | `channel:${channelId}:${chatId}` | `adapter.connected` |
 | **SseListener** | API-server SSE passthrough | `sse:${uuid}` | `!res.writableEnded` |
@@ -328,12 +304,6 @@ interface StreamExecution {
   abortController: AbortController
   status: 'streaming' | 'done' | 'error' | 'aborted'
 
-  // Per-execution injected-message queue. The manager fans `userMessage`
-  // out to every execution's queue. An earlier shared queue lost messages
-  // because the first execution to call `next()` consumed the only copy;
-  // per-execution queues fix this for multi-model.
-  pendingMessages: PendingMessageQueue
-
   // Per-execution ring buffer for reconnect replay. Hitting
   // `maxBufferChunks` drops the oldest entry and bumps `droppedChunks`.
   // Independent buffers prevent a chatty model from evicting a slower
@@ -400,8 +370,8 @@ The terminal status is derived once when the last execution terminates.
 | Token metadata | `agentLoop` usage observer | `finish` chunk projects AI SDK `LanguageModelUsage` → `CherryUIMessageMetadata` |
 
 The manager is chunk-shape-agnostic — multicast, reconnect, abort,
-message injection, persistence-triggering, never "what is text / what is
-reasoning". AI SDK chunk type changes (vNext renames) only touch
+abort-and-restart steering, persistence-triggering, never "what is text /
+what is reasoning". AI SDK chunk type changes (vNext renames) only touch
 `PersistenceListener`; the manager stays stable.
 
 **Final projection.** `statsFromTerminal(finalMessage, mergedTimings)`
@@ -422,7 +392,7 @@ Projected `MessageStats` fields:
 | `totalTokens / promptTokens / completionTokens / thoughtsTokens` | `finalMessage.metadata.*` |
 | `timeFirstTokenMs` | `round(firstTextAt - startedAt)` |
 | `timeCompletionMs` | `round(completedAt - startedAt)` |
-| `timeThinkingMs` | **not projected** — wall-clock `reasoningEndedAt - reasoningStartedAt` can include interleaved tool exec; see `stream-stats-followup` TODO in `agentLoop.ts` |
+| `timeThinkingMs` | **not projected** — wall-clock `reasoningEndedAt - reasoningStartedAt` can include interleaved tool exec; see the `TODO(message-stats-redesign)` note in `PersistenceBackend.ts` |
 
 Backends never derive stats themselves; they just write `input.stats`.
 One projection path, four backends, no duplication.
@@ -438,10 +408,11 @@ class AiStreamManager {
   readonly chatLifecycle: StreamLifecycle
 
   // ── Single dispatch entry ─────────────────────────────────────────
-  // Live topic → inject (push userMessage to every execution queue,
-  // upsert listeners, models ignored). Otherwise → start (evict any
-  // grace-period stream, launch one execution per `models` entry).
-  // Multi-model is detected from `models.length > 1`.
+  // Live topic → inject (agent-session only: upsert listeners onto the
+  // running stream, models ignored). Otherwise → start (evict any
+  // grace-period stream, launch one execution per `models` entry). A live
+  // chat topic never reaches the inject branch — `dispatch` restarts it via
+  // `abortAndAwait` first. Multi-model is detected from `models.length > 1`.
   send(input: SendInput): SendResult
 
   // ── Ad-hoc prompt stream (translate / topic-naming / model probes)
@@ -463,9 +434,9 @@ class AiStreamManager {
 
   // ── Control ───────────────────────────────────────────────────────
   abort(topicId: string, reason: string): void
-  // Per-execution fan-out for mid-stream user input (same as send()'s
-  // 'injected' branch but without listener upsert).
-  injectMessage(topicId: string, message: Message): boolean
+  // Abort a live turn and await its executions settling (partial persists as
+  // `paused`) before evicting — used by `dispatch` to restart a chat turn.
+  abortAndAwait(topicId: string, reason: string): Promise<void>
   hasLiveStream(topicId: string): boolean
 
   // ── Execution-loop callbacks (driven internally; public for tests) ─
@@ -486,7 +457,7 @@ interface SendInput {
   topicId: string
   models: ReadonlyArray<{ modelId: UniqueModelId; request: AiStreamRequest; rootSpan?: Span }>
   listeners: StreamListener[]
-  userMessage?: Message              // inject path: pushed to every execution's queue
+  userMessage?: Message              // persisted user row; not consumed by send() — callers' bookkeeping
   siblingsGroupId?: number
   lifecycle?: StreamLifecycle        // omit → chatLifecycle; streamPrompt passes promptStreamLifecycle
 }
@@ -498,8 +469,11 @@ interface SendResult {
 ```
 
 - **injected**: topic has a live stream (`pending` or `streaming`) →
-  `models` is ignored, `userMessage` (if any) is pushed to every
-  execution's `pendingMessages`, `listeners` upsert by id.
+  `models` is ignored and `listeners` upsert by id; **no message is
+  injected**. Only agent-session topics reach this branch (the dispatcher
+  aborts+restarts a live chat topic before calling `send()`); the
+  agent-session follow-up was already enqueued on the session's
+  `pendingTurns` by its provider.
 - **started**: topic is idle or grace-period (terminal) → any leftover
   grace-period stream is evicted, a new `ActiveStream` is created with
   `isMultiModel = models.length > 1`, one execution launched per model.
@@ -531,8 +505,8 @@ already wired to.
 
 **Step 3 — `pipeStreamLoop` tees the chunk stream.**
 
-`pipeStreamLoop` is the shared chunk-pipe primitive (same one
-`AiService.runPromptStream` uses). It `tee()`s the stream into two
+`pipeStreamLoop` is the shared chunk-pipe primitive (the one
+`AiStreamManager.runExecutionLoop` uses). It `tee()`s the stream into two
 independent branches:
 
 | Branch | Consumer | Purpose |
@@ -602,175 +576,54 @@ dispatchStreamRequest → manager.send({ models, listeners, siblingsGroupId })
                           │
                           ├─ create ActiveStream (isMultiModel = true, 2 executions)
                           ├─ launch one execution loop per model, each with its own
-                          │  pendingMessages and ring buffer
+                          │  ring buffer
                           └─ return { mode: 'started', executionIds: [gpt-4o, claude-sonnet] }
 ```
 
-Mid-stream injection (user sends another message while the response is
-still generating):
+## Steering
 
-- `manager.send` takes the inject branch and pushes a **copy** of
-  `userMessage` into each execution's `pendingMessages` queue.
-- Different executions may consume differently: the agent loop calls
-  `drain()`; the Claude Code provider iterates `AsyncIterable`. Per-execution
-  queues mean no race for a single shared copy.
-- Every model sees the full follow-up sequence.
+Steering a chat turn is **abort-and-restart**, not mid-turn injection. When a
+new `Ai_Stream_Open` arrives for a topic that is still streaming,
+`dispatchStreamRequest` calls `manager.abortAndAwait(topicId, 'steer-restart')`:
+it aborts every execution, awaits their loops settling (each partial persists
+as `paused` via the normal terminal path), and evicts the stream — then the
+following `send()` starts a fresh turn. Awaiting settlement before re-dispatch
+is what avoids an orphaned `pending` row and the same-`(topic, model)` race a
+synchronous abort+restart would create.
 
-## End-to-end data flows
+Agent-session topics are the exception: they are **not** aborted. The follow-up
+is enqueued on the session's `pendingTurns` and the running turn is interrupted
+between tool calls; `send()` only upserts the new subscriber. See
+[Agent Session Runtime → Live follow-up](./agent-session-runtime.md#live-follow-up).
 
-### Submit message (standard path)
+## End-to-end flows
 
-```
-Renderer                           Main
-────────                           ────
-1. transport.sendMessages()
-2. Ai_Stream_Open ────────────→  dispatchStreamRequest(subscriber, req)
-                                    │
-                                    └─ provider.prepareDispatch(subscriber, req, ctx)
-                                         ├─ persist user message
-                                         ├─ reserve assistant placeholder(s)
-                                         ├─ build listeners + models
-                                         └─ return PreparedDispatch
-                                    │
-                                    └─ manager.send(prepared)
-                                         ├─ create ActiveStream + N executions
-                                         └─ each execution starts runExecutionLoop
-                                              │
-3. ←── Ai_StreamChunk ──── WebContentsListener ←── onChunk broadcast
-4. ←── Ai_StreamChunk ──── ...
-                                              │
-                                          (stream ends)
-                                              │
-5. ←── Ai_StreamDone ──── WebContentsListener ←── onExecutionDone
-                          PersistenceListener ←── onExecutionDone
-                             └─ backend.persistAssistant(...)
-                                              │
-                                          chat lifecycle → scheduleCleanup(30 s)
-```
+One row per flow. The two with dedicated docs are cross-linked rather than
+duplicated; the rest are stream-manager-specific.
 
-### Tool-approval pause + resume
+| Flow | Trigger | Mechanism | Terminal / result |
+|---|---|---|---|
+| Submit (standard) | `Ai_Stream_Open` | `dispatchStreamRequest` → `prepareDispatch` (persist user msg, reserve placeholders, build listeners + models) → `manager.send` → N × `runExecutionLoop` | `Ai_StreamDone`; `PersistenceListener.persistAssistant`; chat lifecycle `scheduleCleanup(30 s)` |
+| Steering — chat resubmit | `Ai_Stream_Open` on a live chat topic | `dispatch` → `manager.abortAndAwait` (abort execs, await settle as `paused`, evict) → `manager.send` starts a fresh turn | prior partial persisted as **`paused`**; new turn streams — see [Steering](#steering) |
+| Agent-session follow-up | `Ai_Stream_Open` on a live `agent-session:*` topic | provider persists the user row, `enqueueUserMessage` → `pendingTurns`, interrupt-when-safe; `manager.send` upserts the subscriber → `{ mode: 'injected' }` | next turn starts from `pendingTurns` — see [Agent Session Runtime](./agent-session-runtime.md#live-follow-up) |
+| Tool-approval pause+resume | approval-request chunk → `awaiting-approval` | decision via `Ai_ToolApproval_Respond`; Claude-Agent unblocks `canUseTool`, MCP dispatches `continue-conversation` | card clears when the resumed stream broadcasts `pending` — see [Tool Approval](./tool-approval.md) |
+| Reconnect | `Ai_Stream_Attach` on mount | `manager.attach`: `not-found` / streaming (register listener + compact replay) / done-paused (`finalMessage(s)`) / error | live chunks resume, or the final row is returned |
+| Abort — user stop | `Ai_Stream_Abort` | per exec: `abortController.abort` → loop `signal` aborts → broadcast reader `cancel` → read loop `done` | partial persisted as **`paused`**; topic status → `aborted` (or `awaiting-approval` if an exec had it set) |
+| Abort — no subscribers | last `WebContentsListener` dies + `backgroundMode === 'abort'` | `onChunk` prunes dead listeners; `listeners.size === 0` → auto `abort(topicId, 'no-subscribers')` | partial persisted as **`paused`** — never silently `success` or leaked |
+| Multi-window | window B opens a live topic | B sends `Ai_Stream_Attach` → compact replay + its own `WebContentsListener`; each chunk fans out to A and B | both windows render the same chunks in sync |
+| Channel / Agent | `AiStreamManager.send` in-process (no IPC) | scenario differs only by listener composition (table below) | per-listener effect |
 
-```
-Renderer                           Main
-────────                           ────
-                                   Stream emits `tool-approval-request` chunk
-                                     └─ exec.awaitingApproval = true
-                                     └─ ChatStreamLifecycle broadcasts:
-                                          { status, awaitingApprovalAnchors: [{ executionId, anchorMessageId }] }
-                                     └─ stream ends (cleanly, via onExecutionDone)
-                                     └─ resolveTerminalStatus → 'awaiting-approval'
-   useTopicAwaitingApproval(topic).isAwaitingApproval = true
-   → UI shows approval card
-1. Ai_ToolApproval_Respond ───→  AiService handler
-                                     ├─ apply decisions to anchor.data.parts (DB authoritative)
-                                     ├─ if all approvals decided:
-                                     │    Claude-Agent: toolApprovalRegistry.dispatch unblocks canUseTool
-                                     │    MCP:          dispatchStreamRequest(continue-conversation request)
-                                     │                  └─ persistent provider resumes against anchor
-                                     └─ new stream onCreated → broadcasts 'pending'
-                                          → cross-window cache flips back
-                                          → renderer hides approval card
-```
+**Topic status needs no `attach`.** Observers that only care "is this topic
+live?" (sidebar loading indicators, topic-list status dots) don't register a
+`WebContentsListener`. Every status transition writes the SharedCache key
+`topic.stream.statuses.${topicId}`; observers read it via `useSharedCache`
+directly. `Ai_Stream_Attach` is only needed when a window wants live chunks.
 
-### Mid-stream message injection
-
-```
-Renderer                           Main
-────────                           ────
-Stream still running...
-1. Ai_Stream_Open ────────────→  provider.prepareDispatch → PreparedDispatch
-                                    │
-                                    └─ manager.send (live stream)
-                                         ├─ each execution: pendingMessages.push(userMessage)
-                                         ├─ listeners upsert (by id)
-                                         └─ return { mode: 'injected', executionIds }
-                                    │
-                                    Each execution's consumer (agent loop or Claude Code)
-                                    drains its own queue between iterations and appends
-                                    the messages to its history.
-```
-
-### Reconnect (returning to a topic)
-
-```
-Renderer                           Main
-────────                           ────
-useChat mounts → transport.reconnectToStream()
-Ai_Stream_Attach ──────────→  manager.attach(sender, { topicId })
-                                 ├─ no stream      → { status: 'not-found' }
-                                 ├─ streaming      → register WebContentsListener;
-                                 │                    return compact replay per execution
-                                 ├─ done / paused  → { finalMessage, finalMessages }
-                                 └─ error          → { error }
-```
-
-### Abort & backgroundMode
-
-**User stop (`Ai_Stream_Abort`).**
-
-1. `manager.abort(topicId, 'user-requested')`.
-2. Per execution:
-   - Close `exec.pendingMessages` (unblocks any consumer waiting on `next()`).
-   - `exec.status = 'aborted'`.
-   - `abortController.abort(reason)` → execution loop's `signal` is
-     aborted → broadcast reader's `cancel()` → main read loop returns
-     `done`.
-3. Exit path is "signal aborted + status === 'aborted'" →
-   `onExecutionPaused` → partial finalMessage persisted as `paused`.
-4. Topic-level `stream.status` derives to `aborted` (or
-   `awaiting-approval` if any exec had `awaitingApproval` set).
-
-**Every listener dies + `config.backgroundMode === 'abort'`.**
-
-Scenario: every observing window closed (every
-`WebContentsListener.isAlive()` returns false).
-
-1. `onChunk` removes dead listeners before each broadcast.
-2. If `stream.listeners.size === 0` after cleanup, manager auto-calls
-   `abort(topicId, 'no-subscribers')`.
-3. Same path as user stop — partial persisted as `paused`.
-
-Guarantee: with every window closed, the partial reply is correctly
-marked `paused`, never silently labelled `success` or leaked.
-
-### Multi-window observation
-
-```
-Window A                            Window B
-──────                              ──────
-Ai_Stream_Open                      (later)
-  → WebContentsListener(A) +        opens same topic
-    PersistenceListener             Ai_Stream_Attach
-                                     → returns compact replay
-                                     → register WebContentsListener(B)
-
-chunk arrives:
-  WebContentsListener(A) → A renders
-  WebContentsListener(B) → B renders  (same chunk, both windows in sync)
-```
-
-**Topic status needs no `attach`.** Observers that only care "is this
-topic live?" (sidebar loading indicators, topic list status dots, …)
-don't register a `WebContentsListener`. Every status transition writes
-to the SharedCache key `topic.stream.statuses.${topicId}`; observers
-just `useSharedCache(...)` directly. `Ai_Stream_Attach` is only
-needed when a window wants live chunks (e.g. rendering the in-flight
-message).
-
-### Channel / Agent integration
+### Channel / Agent listener composition
 
 Channel adapters and the agent scheduler call `AiStreamManager.send`
-directly inside Main — no IPC:
-
-```typescript
-aiStreamManager.send({
-  topicId,
-  models: [{ modelId: uniqueModelId, request: {...} }],
-  listeners: [new ChannelAdapterListener(adapter, chatId), sentinelListener]
-})
-```
-
-The scenario differences are entirely in the listener composition:
+directly inside Main — no IPC. The scenario differences are entirely in the
+listener composition:
 
 | Scenario | Listeners | Effect |
 |---|---|---|
@@ -813,6 +666,7 @@ built-in `Cache_Sync` broadcast). The entry shape is
   status: 'pending' | 'streaming' | 'done' | 'aborted' | 'awaiting-approval' | 'error'
   activeExecutions: ActiveExecution[]         // execs currently `streaming`
   awaitingApprovalAnchors: ActiveExecution[]  // execs with awaitingApproval = true
+  lastCompletedAt?: number                    // bumped only on `done`; the fulfilled-badge read-receipt gate
 }
 ```
 
@@ -858,7 +712,7 @@ benefits:
 
 - Provider unit tests assert on `PreparedDispatch` shape without mocking
   the manager.
-- The inject / start / multi-model fan-out routing lives in exactly one
+- The restart / start / multi-model fan-out routing lives in exactly one
   place.
 
 ### Provider interface
@@ -907,8 +761,8 @@ wins).
 | | Persistent | Temporary | Agent |
 |---|---|---|---|
 | User message timing | before stream (tree node) | before stream (append) | before stream (agents DB) |
-| Assistant placeholder | created pending before stream | none | none |
-| Terminal write | `update` placeholder | `append` new row | `persistAssistantMessage` |
+| Assistant placeholder | created pending before stream | none | created pending before stream (atomic with user msg) |
+| Terminal write | `update` placeholder | `append` new row | `update` placeholder (`persistAssistant`) |
 | Backend | `MessageServiceBackend` | `TemporaryChatBackend` | `AgentSessionMessageBackend` |
 | Multi-model | ✓ | ✗ (single-model) | ✗ (single-model) |
 | Regenerate | ✓ | ✗ | ✗ |
@@ -955,7 +809,7 @@ the new.
 
 | Case | Handling |
 |---|---|
-| User sends again on the same topic mid-stream | `send` takes the inject branch; `userMessage` is fanned out to every execution's queue |
+| User sends again on the same topic mid-stream (chat) | `dispatch` calls `abortAndAwait` (prior turn persists as `paused`), then `send` starts a fresh turn |
 | Retry immediately after stream ends | `send` takes start; `evictStream` clears the grace-period entry first |
 | Window closes mid-stream | Next broadcast sees `WebContentsListener.isAlive() === false` and removes it; `PersistenceListener` doesn't depend on a window |
 | All windows closed + `backgroundMode='continue'` | Stream continues; `PersistenceListener` persists when done |
@@ -964,7 +818,7 @@ the new.
 | Same window re-attaches | Listener id is stable (`wc:${wc.id}:${topicId}`); `addListener` upserts by id |
 | Attach mid-stream | `attach` returns compact replay per execution (each buffer compacted independently); observer fills in the gap |
 | Ring buffer overflow | At `maxBufferChunks` the oldest chunk drops and `droppedChunks++`; subsequent attach logs the total dropped — replay is no longer lossless |
-| Multi-model + injection | Fanned out per execution; no message lost |
+| Multi-model + resubmit | `abortAndAwait` settles all executions before restart; no orphaned `pending` row |
 | Stream emits `tool-approval-request` | `exec.awaitingApproval = true`; on stream end the topic surfaces `awaiting-approval` via the shared cache |
 | Main process restart | `activeStreams` clears; in-flight streams are lost; the renderer re-reads from the DB |
 

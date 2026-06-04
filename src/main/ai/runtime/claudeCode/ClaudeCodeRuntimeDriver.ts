@@ -2,10 +2,13 @@ import {
   type Options,
   type Query,
   query as createClaudeQuery,
+  type SDKResultMessage,
   type SDKSystemMessage,
   type SDKUserMessage
 } from '@anthropic-ai/claude-agent-sdk'
-import type { BetaUsage } from '@anthropic-ai/sdk/resources/beta/messages/messages'
+
+type BetaUsage = SDKResultMessage['usage']
+import { loggerService } from '@logger'
 import type { ClaudeAgentToolPolicySnapshot } from '@main/ai/tools/adapters/claudeCode/agentTools'
 import {
   buildClaudeToolPolicy,
@@ -14,9 +17,7 @@ import {
 } from '@main/ai/tools/adapters/claudeCode/agentTools'
 import { application } from '@main/core/application'
 import type { Tool } from '@shared/ai/tool'
-import type { AgentSessionEntity } from '@shared/data/api/schemas/sessions'
-import type { Message } from '@shared/data/types/message'
-import type { UIMessageChunk } from 'ai'
+import type { AgentSessionEntity, AgentSessionMessageEntity } from '@shared/data/api/schemas/sessions'
 
 import type {
   AgentRuntimeConnectInput,
@@ -29,6 +30,9 @@ import type {
 import { buildClaudeCodeQueryRequestForAgentSession } from './agentSessionWarmup'
 import { AgentSessionWorkspaceError, assertClaudeCodeWorkspaceDirectory } from './settingsBuilder'
 import { ClaudeCodeStreamAdapter, convertClaudeCodeUsage } from './streamAdapter'
+import type { McpToolDisplayMetadata, ToolApprovalEmitterHolder } from './types'
+
+const logger = loggerService.withContext('ClaudeCodeRuntimeDriver')
 
 class AsyncEventQueue<T> implements AsyncIterable<T> {
   private readonly items: T[] = []
@@ -113,7 +117,8 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
   private query?: Query
   private adapter?: ClaudeCodeStreamAdapter
   private adapterModelId?: string
-  private adapterMaxToolResultSize?: number
+  private approvalEmitter?: ToolApprovalEmitterHolder
+  private mcpToolMetadata?: Record<string, McpToolDisplayMetadata>
   private pendingInitMessage?: SDKSystemMessage
   private resumeToken?: string
   private toolPolicySnapshot?: ClaudeAgentToolPolicySnapshot
@@ -155,7 +160,8 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
       ? warmQuery.query(this.sdkInputQueue)
       : createClaudeQuery({ prompt: this.sdkInputQueue, options })
     this.adapterModelId = request.sdkModelId
-    this.adapterMaxToolResultSize = request.settings.maxToolResultSize
+    this.approvalEmitter = request.settings.approvalEmitter
+    this.mcpToolMetadata = request.settings.mcpToolMetadata
     this.toolPolicySnapshot = request.settings.toolPolicySnapshot
     void this.runQueryLoop()
     return this
@@ -167,7 +173,7 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
   }
 
   send(input: AgentRuntimeUserInput): void {
-    this.adapter = this.createAdapter(this.adapterModelId ?? this.input.modelId, this.adapterMaxToolResultSize)
+    this.adapter = this.createAdapter(this.adapterModelId ?? this.input.modelId)
 
     if (this.pendingInitMessage) {
       this.adapter.handleMessage(this.pendingInitMessage)
@@ -180,6 +186,10 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
   async interrupt(): Promise<void> {
     this.adapter?.finalizeOpenParts()
     await this.query?.interrupt()
+  }
+
+  shouldCloseAfterTurn(): boolean {
+    return Boolean(this.input.trace) && application.get('ClaudeCodeTraceBridgeService').isTraceModeEnabled()
   }
 
   async applyPolicyUpdate(update: AgentRuntimePolicyUpdate): Promise<boolean> {
@@ -196,6 +206,7 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
   close(): void {
     this.sdkInputQueue.close()
     this.abortController.abort('agent-runtime-closed')
+    this.disposeApprovalEmitter()
     this.query?.close()
     this.eventQueue.close()
   }
@@ -212,7 +223,12 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
         }
 
         if (!this.adapter) {
-          if (message.type === 'result') this.updateResumeToken(message.session_id)
+          if (message.type === 'result') {
+            this.updateResumeToken(message.session_id)
+            logger.warn('Received a result message with no active turn; dropping turn-complete', {
+              sessionId: this.input.sessionId
+            })
+          }
           continue
         }
 
@@ -225,6 +241,7 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
           // the chunk shape identical to `attachUsageObserver` (AI SDK runtime).
           this.emitUsageMetadata(result.message.usage)
           this.adapter = undefined
+          this.disposeApprovalEmitter()
           this.eventQueue.push({ type: 'turn-complete' })
         }
       }
@@ -235,6 +252,7 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
       // instead of dropping the partial response and surfacing an error.
       const salvaged = this.adapter?.handleTruncationError(error) ?? false
       this.adapter = undefined
+      this.disposeApprovalEmitter()
       this.eventQueue.push(salvaged ? { type: 'turn-complete' } : { type: 'error', error })
     } finally {
       this.query = undefined
@@ -242,16 +260,26 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
     }
   }
 
-  private createAdapter(modelId: string, maxToolResultSize: number | undefined): ClaudeCodeStreamAdapter {
+  private createAdapter(modelId: string): ClaudeCodeStreamAdapter {
+    this.bindApprovalEmitter()
     return new ClaudeCodeStreamAdapter({
       modelId,
-      settings: { maxToolResultSize },
       streamOptions: {} as never,
       sink: {
-        enqueue: (chunk) => this.eventQueue.push({ type: 'chunk', chunk: chunk as unknown as UIMessageChunk })
+        enqueue: (chunk) => this.eventQueue.push({ type: 'chunk', chunk })
       },
-      onSessionId: (resumeToken) => this.updateResumeToken(resumeToken)
+      onSessionId: (resumeToken) => this.updateResumeToken(resumeToken),
+      mcpToolMetadata: this.mcpToolMetadata
     })
+  }
+
+  private bindApprovalEmitter(): void {
+    if (!this.approvalEmitter) return
+    this.approvalEmitter.emit = (chunk) => this.eventQueue.push({ type: 'chunk', chunk })
+  }
+
+  private disposeApprovalEmitter(): void {
+    this.approvalEmitter?.dispose?.()
   }
 
   private updateResumeToken(resumeToken: string): void {
@@ -281,7 +309,7 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
   }
 }
 
-function toSdkUserMessage(message: Message, resumeToken?: string): SDKUserMessage {
+function toSdkUserMessage(message: AgentSessionMessageEntity, resumeToken?: string): SDKUserMessage {
   return {
     type: 'user',
     message: { role: 'user', content: extractMessageText(message) },
@@ -290,7 +318,7 @@ function toSdkUserMessage(message: Message, resumeToken?: string): SDKUserMessag
   }
 }
 
-function extractMessageText(message: Message): string {
+function extractMessageText(message: AgentSessionMessageEntity): string {
   return (
     message.data?.parts
       ?.filter((part): part is { type: 'text'; text: string } => part.type === 'text' && 'text' in part)
@@ -319,5 +347,11 @@ export class ClaudeCodeRuntimeDriver implements AgentSessionRuntimeDriver {
 
   async connect(input: AgentRuntimeConnectInput): Promise<AgentRuntimeConnection> {
     return new ClaudeCodeRuntimeConnection(input).start()
+  }
+
+  onSessionIdle(sessionId: string): void {
+    // `prewarmAgentSession` already no-ops in trace mode (it closes any warm
+    // queries and returns), so no driver-side trace guard is needed here.
+    void application.get('ClaudeCodeWarmQueryManager').prewarmAgentSession(sessionId)
   }
 }

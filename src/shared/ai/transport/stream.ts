@@ -101,7 +101,11 @@ export type AiStreamOpenRequest = {
   | {
       /** Brand-new user turn: create the user msg + N assistant placeholders. */
       trigger: 'submit-message'
-      /** Parent of the new user msg. Omit to auto-resolve to the active branch tip. */
+      /**
+       * Parent of the new user msg. Pass the active branch tip. Omit ONLY for the first
+       * message of an empty topic (creates the topic root) — main does not auto-resolve to
+       * the tip, and omitting it on a non-empty topic is rejected as a duplicate root.
+       */
       parentAnchorId?: string
       /** Content of the new user msg. */
       userMessageParts: CherryMessagePart[]
@@ -176,9 +180,9 @@ export type AiStreamOpenResponse =
   | {
       /**
        * `'started'`  — a brand new stream was created on this topic.
-       * `'injected'` — a stream was already live on this topic; the new
-       *                 message was injected into every running execution
-       *                 via `AiStreamManager.injectMessage`.
+       * `'injected'` — a stream was already live on this topic (agent
+       *                 session follow-up); the new subscriber was attached
+       *                 to the running stream rather than starting a turn.
        */
       mode: 'started' | 'injected'
       /** Multi-model: execution IDs for frontend to create per-model streams. */

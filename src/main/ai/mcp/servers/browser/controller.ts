@@ -247,7 +247,7 @@ export class CdpBrowserController {
       (function() {
         window.addEventListener('message', function(e) {
           if (e.data && e.data.channel === 'tabbar-action') {
-            console.log(JSON.stringify(e.data));
+            // Tab bar action received
           }
         });
       })();
@@ -302,8 +302,8 @@ export class CdpBrowserController {
   private createTabBarView(windowInfo: WindowInfo): BrowserView {
     const tabBarView = new BrowserView({
       webPreferences: {
-        contextIsolation: false,
-        sandbox: false,
+        contextIsolation: true,
+        sandbox: true,
         nodeIntegration: false
       }
     })

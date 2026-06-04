@@ -8,7 +8,7 @@ import { agentService } from '@data/services/AgentService'
 import { agentSessionMessageService } from '@data/services/AgentSessionMessageService'
 import { sessionService } from '@data/services/SessionService'
 import { application } from '@main/core/application'
-import type { Message } from '@shared/data/types/message'
+import type { AgentSessionMessageEntity } from '@shared/data/api/schemas/sessions'
 import { parseUniqueModelId } from '@shared/data/types/model'
 import { v7 as uuidv7 } from 'uuid'
 
@@ -16,7 +16,7 @@ import { extractAgentSessionId, isAgentSessionTopic } from '../../agentSession/t
 import { startAiTurnTrace } from '../../observability'
 import { runtimeDriverRegistry } from '../../runtime'
 import type { StreamListener } from '../types'
-import type { ChatContextProvider, DispatchContext, PreparedDispatch } from './ChatContextProvider'
+import type { ChatContextProvider, PreparedDispatch } from './ChatContextProvider'
 import type { MainDispatchRequest } from './dispatch'
 
 export class AgentChatContextProvider implements ChatContextProvider {
@@ -26,11 +26,7 @@ export class AgentChatContextProvider implements ChatContextProvider {
     return isAgentSessionTopic(topicId)
   }
 
-  async prepareDispatch(
-    subscriber: StreamListener,
-    req: MainDispatchRequest,
-    ctx: DispatchContext
-  ): Promise<PreparedDispatch> {
+  async prepareDispatch(subscriber: StreamListener, req: MainDispatchRequest): Promise<PreparedDispatch> {
     if (req.trigger !== 'submit-message') {
       throw new Error(`Agent sessions only support 'submit-message' (got '${req.trigger}')`)
     }
@@ -55,32 +51,34 @@ export class AgentChatContextProvider implements ChatContextProvider {
 
     const uniqueModelId = agent.model
 
-    const userText =
-      req.userMessageParts
-        ?.filter((p): p is { type: 'text'; text: string } => p.type === 'text')
-        .map((p) => p.text)
-        .join('\n') || ''
-
     const userMessageId = uuidv7()
-    const userMessageParts = req.userMessageParts ?? [{ type: 'text', text: userText }]
+    const userMessageParts = req.userMessageParts ?? []
     const createdAt = new Date().toISOString()
 
-    const userMessage: Message = {
+    const userMessage: AgentSessionMessageEntity = {
       id: userMessageId,
-      topicId: req.topicId,
-      parentId: null,
+      sessionId,
       role: 'user',
       data: { parts: userMessageParts },
-      searchableText: '',
       status: 'success',
-      siblingsGroupId: 0,
+      searchableText: '',
+      modelId: null,
+      modelSnapshot: null,
+      traceId: null,
+      stats: null,
+      runtimeResumeToken: null,
       createdAt,
       updatedAt: createdAt
     }
 
-    if (ctx.hasLiveStream) {
-      // Inject path — placeholder + listener already exist on the in-flight execution.
-      // Adding new ones would orphan a pending row and clobber the listener mid-stream.
+    // Decide enqueue-vs-begin off the runtime entry's authoritative state, NOT
+    // `AiStreamManager.hasLiveStream`: the latter is false during the inter-turn drain window
+    // (the settled stream is terminal-in-grace) while the entry is mid-transition, so trusting it
+    // would take the begin branch and clobber the in-flight drain's `currentTurn` / `pendingTurns`.
+    if (application.get('AgentSessionRuntimeService').isSessionBusy(sessionId)) {
+      // Follow-up to an in-flight session: persist the user row, hand the message to the
+      // runtime so it opens the next turn (interrupt → re-dispatch), and attach
+      // the new subscriber. No new placeholder/model — that would orphan a row.
       await agentSessionMessageService.saveMessage({
         sessionId,
         message: {
@@ -91,10 +89,12 @@ export class AgentChatContextProvider implements ChatContextProvider {
         }
       })
 
+      application.get('AgentSessionRuntimeService').enqueueUserMessage(sessionId, userMessage)
+
       return {
         topicId: req.topicId,
         models: [],
-        userMessage,
+        userMessageId,
         listeners: [subscriber],
         isMultiModel: false
       }
@@ -167,13 +167,12 @@ export class AgentChatContextProvider implements ChatContextProvider {
               { id: assistantMessageId, role: 'assistant', parts: [] }
             ],
             messageId: assistantMessageId,
-            runtime: { kind: 'agent-session', sessionId, turnId: runtime.turnId },
-            pendingMessages: runtime.pendingMessages
+            runtime: { kind: 'agent-session', sessionId, turnId: runtime.turnId }
           },
           rootSpan: turnTrace.rootSpan
         }
       ],
-      userMessage,
+      userMessageId,
       listeners: [subscriber, ...runtime.listeners],
       isMultiModel: false
     }

@@ -1,16 +1,16 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { createDashScope } from '../dashscopeProvider'
+import { createDashScopeProvider } from '../dashscope/dashscopeProvider'
 
-describe('createDashScope', () => {
-  it('uses Bailian compatible-api reranks endpoint for reranking', async () => {
+describe('createDashScopeProvider', () => {
+  it('derives Bailian compatible-api reranks endpoint for reranking', async () => {
     const fetchMock = vi.fn(async () =>
       Response.json({
         results: [{ index: 1, relevance_score: 0.9 }]
       })
     )
 
-    const provider = createDashScope({
+    const provider = createDashScopeProvider({
       apiKey: 'test-key',
       baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1/',
       fetch: fetchMock
@@ -39,5 +39,26 @@ describe('createDashScope', () => {
       })
     )
     expect(result.ranking).toEqual([{ index: 1, relevanceScore: 0.9 }])
+  })
+
+  it('keeps custom hosts when deriving the rerank endpoint', async () => {
+    const fetchMock = vi.fn(async () =>
+      Response.json({
+        results: [{ index: 0, relevance_score: 0.8 }]
+      })
+    )
+
+    const provider = createDashScopeProvider({
+      apiKey: 'test-key',
+      baseURL: 'https://proxy.example.com/compatible-mode/v1/',
+      fetch: fetchMock
+    })
+
+    await provider.rerankingModel('gte-rerank-v2').doRerank({
+      query: 'query',
+      documents: { type: 'text', values: ['alpha'] }
+    })
+
+    expect(fetchMock).toHaveBeenCalledWith('https://proxy.example.com/compatible-api/v1/reranks', expect.any(Object))
   })
 })

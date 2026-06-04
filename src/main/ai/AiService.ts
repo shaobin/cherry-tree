@@ -4,6 +4,7 @@ import {
   rerank as aiCoreRerank
 } from '@cherrystudio/ai-core'
 import { assistantDataService } from '@data/services/AssistantService'
+import type { PersonGeneration } from '@google/genai'
 import { loggerService } from '@logger'
 import { application } from '@main/core/application'
 import { BaseService, DependsOn, Injectable, Phase, ServicePhase } from '@main/core/lifecycle'
@@ -14,7 +15,9 @@ import { type TranslateOpenRequest, translateService } from '@main/services/tran
 import { downloadImageAsBase64 } from '@main/utils/downloadAsBase64'
 import { applyApprovalDecisions } from '@shared/ai/transport'
 import { type Assistant } from '@shared/data/types/assistant'
+import type { FileEntry } from '@shared/data/types/file/fileEntry'
 import { type Model, parseUniqueModelId } from '@shared/data/types/model'
+import type { Base64String } from '@shared/file/types/common'
 import { IpcChannel } from '@shared/IpcChannel'
 import { isEmbeddingModel, isRerankModel } from '@shared/utils/model'
 import {
@@ -24,6 +27,7 @@ import {
   type ModelMessage,
   type UIMessageChunk
 } from 'ai'
+import * as z from 'zod'
 
 import { isAgentSessionTopic } from './agentSession/topic'
 import { resolveUIMessageFileUrls } from './messages/messageConverter'
@@ -33,11 +37,11 @@ import type { AgentLoopHooks } from './runtime/aiSdk/loop'
 import { mergeUsage, ZERO_USAGE } from './runtime/aiSdk/observers/usage'
 import { buildAgentParams } from './runtime/aiSdk/params/buildAgentParams'
 import type { RequestFeature } from './runtime/aiSdk/params/feature'
-import { dispatchStreamRequest } from './streamManager/context'
 import { WebContentsListener } from './streamManager/listeners/WebContentsListener'
 import { registerBuiltinTools } from './tools/adapters/aiSdk/builtin'
 import type { AppProviderSettingsMap } from './types'
 import type { AiBaseRequest, AiStreamRequest, AiTransportOptions, ListModelsRequest } from './types/requests'
+import { buildImageProviderOptions, normalizeAspectRatio } from './utils/imageOptions'
 
 const logger = loggerService.withContext('AiService')
 
@@ -84,19 +88,18 @@ export interface AiImageRequest extends AiBaseRequest {
   numInferenceSteps?: number
   guidanceScale?: number
   promptEnhancement?: boolean
-  /** TODO(renderer/aiCore-cleanup): wire personGeneration through to the underlying image runtime once the main image contract formally supports it end-to-end. */
-  personGeneration?: string
+  personGeneration?: PersonGeneration
+  aspectRatio?: string
+  background?: string
+  moderation?: string
+  style?: string
+  /** Vendor-specific image params keyed by provider id; mapped to AI SDK provider options in main. */
+  providerOptions?: Record<string, Record<string, unknown>>
 }
 
-export interface GeneratedImagePayload {
-  kind: 'base64'
-  data: string
-  mediaType?: string
-}
-
-/** Image generation result. */
+/** Image generation result — persisted file entries (main writes the bytes). */
 export interface AiImageResult {
-  images: GeneratedImagePayload[]
+  files: FileEntry[]
 }
 
 /** Embedding request. */
@@ -123,6 +126,16 @@ export interface AiRerankResult {
     document: string
   }>
 }
+
+/** Validates the `Ai_ToolApproval_Respond` IPC payload at the renderer boundary. */
+const ToolApprovalRespondSchema = z.object({
+  approvalId: z.string().min(1),
+  approved: z.boolean(),
+  reason: z.string().optional(),
+  updatedInput: z.record(z.string(), z.unknown()).optional(),
+  topicId: z.string().optional(),
+  anchorId: z.string().optional()
+})
 
 // ── Service ────────────────────────────────────────────────────────
 
@@ -190,86 +203,90 @@ export class AiService extends BaseService {
       return translateService.open(event.sender, request)
     })
 
-    this.ipcHandle(
-      IpcChannel.Ai_ToolApproval_Respond,
-      async (
-        event,
-        payload: {
-          approvalId: string
-          approved: boolean
-          reason?: string
-          updatedInput?: Record<string, unknown>
-          topicId?: string
-          anchorId?: string
-        }
-      ): Promise<{ ok: boolean }> => {
-        // Claude-Agent fast-path: live registry entry unblocks `canUseTool`.
-        const dispatched = application.get('AgentSessionRuntimeService').respondToolApproval(payload.approvalId, {
-          approved: payload.approved,
-          reason: payload.reason,
-          updatedInput: payload.updatedInput
+    this.ipcHandle(IpcChannel.Ai_ToolApproval_Respond, async (event, rawPayload: unknown): Promise<{ ok: boolean }> => {
+      // Validate the renderer payload at the IPC boundary before any registry dispatch or DB read.
+      const parsed = ToolApprovalRespondSchema.safeParse(rawPayload)
+      if (!parsed.success) {
+        logger.warn('Tool-approval response rejected: invalid payload', { issues: parsed.error.issues })
+        return { ok: false }
+      }
+      const payload = parsed.data
+
+      // Claude-Agent fast-path: live registry entry unblocks `canUseTool`.
+      const dispatched = application.get('AgentSessionRuntimeService').respondToolApproval(payload.approvalId, {
+        approved: payload.approved,
+        reason: payload.reason,
+        updatedInput: payload.updatedInput
+      })
+      if (dispatched) return { ok: true }
+
+      // MCP path: write decisions to DB, then dispatch continue-conversation when nothing is pending.
+      if (!payload.topicId || !payload.anchorId) {
+        logger.warn('Tool-approval response had no live registry entry and no anchor context', {
+          approvalId: payload.approvalId
         })
-        if (dispatched) return { ok: true }
+        return { ok: false }
+      }
 
-        // MCP path: write decisions to DB, then dispatch continue-conversation when nothing is pending.
-        if (!payload.topicId || !payload.anchorId) {
-          logger.warn('Tool-approval response had no live registry entry and no anchor context', {
-            approvalId: payload.approvalId
-          })
-          return { ok: false }
-        }
-
-        // Main is the single authority for the approval mutation: the
-        // renderer no longer PATCHes (it sourced parts from a DB projection
-        // that didn't carry the overlay-only `approval-requested` part and
-        // raced/overwrote the persisted row). The decision is carried
-        // explicitly in the IPC payload; apply it here to the DB-authoritative
-        // parts (the original stream's terminal persistence wrote the
-        // `approval-requested` part onto this row) and persist.
-        const decision = {
+      // Main is the single authority for the approval mutation: the
+      // renderer no longer PATCHes (it sourced parts from a DB projection
+      // that didn't carry the overlay-only `approval-requested` part and
+      // raced/overwrote the persisted row). The decision is carried
+      // explicitly in the IPC payload; apply it here to the DB-authoritative
+      // parts (the original stream's terminal persistence wrote the
+      // `approval-requested` part onto this row) and persist.
+      const decision = {
+        approvalId: payload.approvalId,
+        approved: payload.approved,
+        ...(payload.reason !== undefined && { reason: payload.reason })
+      }
+      // A stale click on a deleted message must resolve through the documented
+      // result shape, not throw out of the handler (getById rejects when the
+      // anchor is missing), consistent with the no-context branch above.
+      let anchor: Awaited<ReturnType<typeof messageService.getById>>
+      try {
+        anchor = await messageService.getById(payload.anchorId)
+      } catch {
+        logger.warn('Tool-approval response anchor is missing or deleted', {
           approvalId: payload.approvalId,
-          approved: payload.approved,
-          ...(payload.reason !== undefined && { reason: payload.reason })
-        }
-        const anchor = await messageService.getById(payload.anchorId)
-        const beforeParts = anchor.data.parts ?? []
-        const targetPresent = beforeParts.some(
-          (p) =>
-            isToolUIPart(p) &&
-            p.state === 'approval-requested' &&
-            (p as { approval?: { id?: string } }).approval?.id === decision.approvalId
-        )
-        const afterParts = applyApprovalDecisions(beforeParts, [decision])
-        // Only write parts when this approval is present on the DB row.
-        // `applyApprovalDecisions` always returns a fresh array, so writing
-        // unconditionally would overwrite real (or not-yet-persisted) parts
-        // with an unchanged set. When the part is overlay-only (persist not
-        // landed yet), the continue dispatch below carries the decision and
-        // the continue provider applies it authoritatively where it reads parts.
-        if (targetPresent) {
-          await messageService.update(payload.anchorId, { data: { parts: afterParts } })
-        }
-
-        // Only resume once every approval on this turn is decided — a turn
-        // can request several tools at once; the not-yet-decided ones keep
-        // their cards.
-        const anyStillPending = afterParts.some((p) => isToolUIPart(p) && p.state === 'approval-requested')
-        if (anyStillPending) {
-          return { ok: true }
-        }
-
-        const aiStreamManager = application.get('AiStreamManager')
-        const subscriber = new WebContentsListener(event.sender, payload.topicId)
-        await dispatchStreamRequest(aiStreamManager, subscriber, {
-          trigger: 'continue-conversation',
-          topicId: payload.topicId,
-          parentAnchorId: payload.anchorId,
-          // Idempotent against the conditional write above; safety net when the part wasn't on the row.
-          approvalDecisions: [decision]
+          anchorId: payload.anchorId
         })
+        return { ok: false }
+      }
+      const beforeParts = anchor.data.parts ?? []
+      const targetPresent = beforeParts.some(
+        (p) => isToolUIPart(p) && p.state === 'approval-requested' && p.approval?.id === decision.approvalId
+      )
+      const afterParts = applyApprovalDecisions(beforeParts, [decision])
+      // Only write parts when this approval is present on the DB row.
+      // `applyApprovalDecisions` always returns a fresh array, so writing
+      // unconditionally would overwrite real (or not-yet-persisted) parts
+      // with an unchanged set. When the part is overlay-only (persist not
+      // landed yet), the continue dispatch below carries the decision and
+      // the continue provider applies it authoritatively where it reads parts.
+      if (targetPresent) {
+        await messageService.update(payload.anchorId, { data: { parts: afterParts } })
+      }
+
+      // Only resume once every approval on this turn is decided — a turn
+      // can request several tools at once; the not-yet-decided ones keep
+      // their cards.
+      const anyStillPending = afterParts.some((p) => isToolUIPart(p) && p.state === 'approval-requested')
+      if (anyStillPending) {
         return { ok: true }
       }
-    )
+
+      const aiStreamManager = application.get('AiStreamManager')
+      const subscriber = new WebContentsListener(event.sender, payload.topicId)
+      await aiStreamManager.dispatch(subscriber, {
+        trigger: 'continue-conversation',
+        topicId: payload.topicId,
+        parentAnchorId: payload.anchorId,
+        // Idempotent against the conditional write above; safety net when the part wasn't on the row.
+        approvalDecisions: [decision]
+      })
+      return { ok: true }
+    })
   }
 
   // ── Streaming chat (agent.stream) ──
@@ -319,7 +336,6 @@ export class AiService extends BaseService {
       tools,
       system,
       options,
-      pendingMessages: request.pendingMessages,
       hookParts: [this.analyticsHookPart(model), ...hookParts]
     })
 
@@ -378,10 +394,34 @@ export class AiService extends BaseService {
       ? { text: request.prompt, images: request.inputImages, ...(request.mask && { mask: request.mask }) }
       : request.prompt
 
+    // Map the canonical painting params onto each vendor's real image-API field
+    // names (negative_prompt / seed / imageConfig / …). AI SDK image models
+    // spread `providerOptions[<providerId>]` into the request body, so this is
+    // how negativePrompt/seed/steps/guidance/aspectRatio actually reach vendors.
+    const imageProviderOptions = buildImageProviderOptions(sdkConfig.providerId, {
+      negativePrompt: request.negativePrompt,
+      seed: request.seed !== undefined ? String(request.seed) : undefined,
+      numInferenceSteps: request.numInferenceSteps,
+      guidanceScale: request.guidanceScale,
+      promptEnhancement: request.promptEnhancement,
+      personGeneration: request.personGeneration,
+      quality: request.quality,
+      aspectRatio: request.aspectRatio,
+      imageSize: request.size,
+      providerOptions: request.providerOptions,
+      background: request.background,
+      moderation: request.moderation,
+      style: request.style
+    })
+    const aspectRatio = normalizeAspectRatio(request.aspectRatio)
+
     const imageParams = {
       model: sdkConfig.modelId,
       prompt: promptParam,
       n: request.n ?? 1,
+      // Client-side default: when the caller omits `size`, fall back to 1024x1024
+      // rather than letting the server pick its own default. Dropping this fallback
+      // (to truly let the server choose) is a behavior decision, not done here.
       size: (request.size ?? '1024x1024') as `${number}x${number}`,
       ...(request.negativePrompt ? { negativePrompt: request.negativePrompt } : {}),
       ...(request.seed !== undefined ? { seed: request.seed } : {}),
@@ -389,6 +429,8 @@ export class AiService extends BaseService {
       ...(request.numInferenceSteps !== undefined ? { numInferenceSteps: request.numInferenceSteps } : {}),
       ...(request.guidanceScale !== undefined ? { guidanceScale: request.guidanceScale } : {}),
       ...(request.promptEnhancement !== undefined ? { promptEnhancement: request.promptEnhancement } : {}),
+      ...(aspectRatio ? { aspectRatio: aspectRatio as `${number}:${number}` } : {}),
+      ...(Object.keys(imageProviderOptions).length > 0 ? { providerOptions: imageProviderOptions } : {}),
       ...(signal ? { abortSignal: signal } : {}),
       experimental_download: async (downloads) => {
         return Promise.all(
@@ -412,15 +454,11 @@ export class AiService extends BaseService {
       imageParams
     )
 
-    const images: GeneratedImagePayload[] = []
+    const dataUrls: Base64String[] = []
     let filteredCount = 0
     for (const image of result.images ?? []) {
       if (image.base64) {
-        images.push({
-          kind: 'base64',
-          data: `data:${image.mediaType || 'image/png'};base64,${image.base64}`,
-          ...(image.mediaType ? { mediaType: image.mediaType } : {})
-        })
+        dataUrls.push(`data:${image.mediaType || 'image/png'};base64,${image.base64}`)
         continue
       }
 
@@ -435,8 +473,10 @@ export class AiService extends BaseService {
         filteredCount
       })
     }
+    const fileManager = application.get('FileManager')
+    const files = await Promise.all(dataUrls.map((data) => fileManager.createInternalEntry({ source: 'base64', data })))
 
-    return { images }
+    return { files }
   }
 
   // ── Embedding ──

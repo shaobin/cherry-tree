@@ -1,3 +1,4 @@
+import { mockMainLoggerService } from '@test-mocks/MainLoggerService'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
@@ -52,7 +53,7 @@ vi.mock('../streamAdapter', () => ({
       }
       if (message.type === 'system' && message.subtype === 'init') {
         this.options.onSessionId(message.session_id)
-        this.options.sink.enqueue({ type: 'response-metadata', id: message.session_id })
+        this.options.sink.enqueue({ type: 'message-metadata', messageMetadata: { modelId: 'sonnet-sdk' } })
         return { type: 'continue' }
       }
       if (message.type === 'stream_event') {
@@ -129,7 +130,7 @@ describe('ClaudeCodeRuntimeDriver', () => {
     mocks.buildRequest.mockResolvedValue({
       key: 'warm-key',
       options: { model: 'sonnet' },
-      settings: { maxToolResultSize: 123 },
+      settings: {},
       sdkModelId: 'sonnet-sdk',
       initializeTimeoutMs: 100
     })
@@ -182,7 +183,7 @@ describe('ClaudeCodeRuntimeDriver', () => {
 
     void connection.send({ message: userMessage() })
     await expect(events.next()).resolves.toMatchObject({
-      value: { type: 'chunk', chunk: { type: 'response-metadata', id: 'resume-init' } }
+      value: { type: 'chunk', chunk: { type: 'message-metadata', messageMetadata: { modelId: 'sonnet-sdk' } } }
     })
 
     queryQueue.push({ type: 'stream_event', event: {}, session_id: 'resume-init' })
@@ -254,6 +255,34 @@ describe('ClaudeCodeRuntimeDriver', () => {
     void connection.close()
   })
 
+  it('warns and drops turn-complete when a result arrives with no active turn', async () => {
+    const queryQueue = createAsyncQueue<any>()
+    const query = { ...queryQueue.iterable, interrupt: vi.fn(), close: vi.fn() }
+    mocks.createClaudeQuery.mockReturnValue(query)
+    const connection = await new ClaudeCodeRuntimeDriver().connect({
+      sessionId: 'session-1',
+      agentId: 'agent-1',
+      modelId: 'claude-code::sonnet' as any
+    })
+    const events = connection.events[Symbol.asyncIterator]()
+
+    // No `send()` -> no active adapter; a stray result must not be silently dropped.
+    queryQueue.push({ type: 'result', subtype: 'success', session_id: 'resume-stray', usage: {} })
+
+    await expect(events.next()).resolves.toMatchObject({
+      value: { type: 'resume-token', token: 'resume-stray' }
+    })
+    expect(mockMainLoggerService.warn).toHaveBeenCalledWith(
+      'Received a result message with no active turn; dropping turn-complete',
+      { sessionId: 'session-1' }
+    )
+
+    // The stream closes with no turn-complete emitted for the stray result.
+    queryQueue.close()
+    await expect(events.next()).resolves.toMatchObject({ done: true })
+    void connection.close()
+  })
+
   it('interrupts and finalizes the active adapter', async () => {
     const queryQueue = createAsyncQueue<any>()
     const query = { ...queryQueue.iterable, interrupt: vi.fn(), close: vi.fn() }
@@ -317,5 +346,46 @@ describe('ClaudeCodeRuntimeDriver', () => {
       })
     })
     void connection.close()
+  })
+
+  it('binds tool approval requests into the active turn stream', async () => {
+    const queryQueue = createAsyncQueue<any>()
+    const query = { ...queryQueue.iterable, interrupt: vi.fn(), close: vi.fn() }
+    const dispose = vi.fn()
+    const approvalEmitter: any = { dispose }
+    mocks.createClaudeQuery.mockReturnValue(query)
+    mocks.buildRequest.mockResolvedValue({
+      key: 'warm-key',
+      options: { model: 'sonnet' },
+      settings: { approvalEmitter },
+      sdkModelId: 'sonnet-sdk',
+      initializeTimeoutMs: 100
+    })
+    const connection = await new ClaudeCodeRuntimeDriver().connect({
+      sessionId: 'session-1',
+      agentId: 'agent-1',
+      modelId: 'claude-code::sonnet' as any
+    })
+    const events = connection.events[Symbol.asyncIterator]()
+
+    void connection.send({ message: userMessage() })
+    approvalEmitter.emit({
+      type: 'tool-approval-request',
+      approvalId: 'approval-1',
+      toolCallId: 'tool-1'
+    } as any)
+
+    await expect(events.next()).resolves.toMatchObject({
+      value: {
+        type: 'chunk',
+        chunk: {
+          type: 'tool-approval-request',
+          approvalId: 'approval-1',
+          toolCallId: 'tool-1'
+        }
+      }
+    })
+    void connection.close()
+    expect(dispose).toHaveBeenCalled()
   })
 })
