@@ -15,6 +15,8 @@ import {
 import type { ApiKeyEntry, Provider } from '@shared/data/types/provider'
 import { isEmpty } from 'lodash'
 
+import { providerNeedsApiKeyForModelSync } from './providerModelSyncRequirements'
+
 const logger = loggerService.withContext('ProviderModelSync')
 
 export type ModelSyncErrorCode = 'NO_ENABLED_API_KEY'
@@ -28,16 +30,6 @@ export class ModelSyncError extends Error {
     super(message)
     this.name = 'ModelSyncError'
   }
-}
-
-function providerNeedsApiKeyForModelSync(provider: Provider): boolean {
-  return !(
-    provider.id === 'ollama' ||
-    provider.id === 'lmstudio' ||
-    provider.id === 'copilot' ||
-    provider.authType === 'iam-gcp' ||
-    provider.authType === 'iam-aws'
-  )
 }
 
 type ProviderResolveModelsPath = Extract<ConcreteApiPaths, `/providers/${string}/models:resolve`>
